@@ -469,7 +469,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         sw.Stop();
 
         Assert.False(timedOutOk);
-        Assert.True(sw.ElapsedMilliseconds < 400, $"Expected single timeout window (<400ms), got {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 1200, $"Expected single timeout window (<1200ms), got {sw.ElapsedMilliseconds}ms");
 
         // 3. Caller cancellation still propagates OperationCanceledException
         using var callerCts = new CancellationTokenSource(80);

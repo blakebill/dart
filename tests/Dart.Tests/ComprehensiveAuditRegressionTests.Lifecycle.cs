@@ -1525,17 +1525,27 @@ public sealed partial class ComprehensiveAuditRegressionTests
     {
         private readonly System.Net.Sockets.TcpListener _listener;
         private readonly Dictionary<string, (int DelayMs, string StatusLine, string Body)> _routes;
+        private readonly string? _gatedRoute;
+        private readonly TimeSpan _gateTimeout;
+        private readonly TaskCompletionSource<bool> _gateOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource _cts = new();
         private readonly Task _acceptLoop;
         private int _inFlight;
         private int _maxConcurrent;
+        private int _gatedRouteGateOpened;
 
         public int Port { get; }
         public int MaxConcurrentRequests => Volatile.Read(ref _maxConcurrent);
+        public bool GatedRouteOpenedBeforeResponse => Volatile.Read(ref _gatedRouteGateOpened) != 0;
 
-        public RoutedDelayedLoopbackHttpServer(Dictionary<string, (int DelayMs, string StatusLine, string Body)> routes)
+        public RoutedDelayedLoopbackHttpServer(
+            Dictionary<string, (int DelayMs, string StatusLine, string Body)> routes,
+            string? gatedRoute = null,
+            TimeSpan? gateTimeout = null)
         {
             _routes = routes;
+            _gatedRoute = gatedRoute;
+            _gateTimeout = gateTimeout ?? TimeSpan.FromSeconds(5);
             _listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
             _listener.Start();
             Port = ((System.Net.IPEndPoint)_listener.LocalEndpoint).Port;
@@ -1572,11 +1582,31 @@ public sealed partial class ComprehensiveAuditRegressionTests
                     var firstLine = req.Split("\r\n", 2, StringSplitOptions.None)[0];
                     var parts = firstLine.Split(' ');
                     var path = parts.Length >= 2 ? parts[1] : "/";
-                    var (delayMs, statusLine, body) = _routes.TryGetValue(path, out var r)
+                    var isKnownRoute = _routes.TryGetValue(path, out var r);
+                    var (delayMs, statusLine, body) = isKnownRoute
                         ? r : (0, "HTTP/1.1 404 Not Found", "not found");
+                    var isGatedRoute = _gatedRoute is not null && string.Equals(path, _gatedRoute, StringComparison.Ordinal);
+                    if (isGatedRoute)
+                    {
+                        var gateOpened = false;
+                        try
+                        {
+                            await _gateOpened.Task.WaitAsync(_gateTimeout, _cts.Token);
+                            gateOpened = true;
+                        }
+                        catch (TimeoutException)
+                        {
+                            gateOpened = false;
+                        }
+
+                        if (gateOpened)
+                            Volatile.Write(ref _gatedRouteGateOpened, 1);
+                    }
                     if (delayMs > 0) await Task.Delay(delayMs, _cts.Token);
                     await TestFixtures.WriteHttpResponseAndDrainAsync(
                         client, stream, statusLine, "text/plain; charset=utf-8", body, _cts.Token);
+                    if (isKnownRoute && !isGatedRoute)
+                        _gateOpened.TrySetResult(true);
                 }
             }
             catch { }
@@ -1629,7 +1659,7 @@ public sealed partial class ComprehensiveAuditRegressionTests
         var emptyBin = Path.Combine(dir, "no-bin");
         var proxy = new MockSystemProxyBackend();
         await using var apiServer = new LoopbackMockClashApiServer();
-        await using var http = new RoutedDelayedLoopbackHttpServer(routes);
+        await using var http = new RoutedDelayedLoopbackHttpServer(routes, gatedRoute: "/sub-active");
 
         var (mixedPort, _) = AllocateTwoFreePorts();
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -1683,14 +1713,14 @@ public sealed partial class ComprehensiveAuditRegressionTests
             return Task.FromResult(true);
         };
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
         await ctrl.RunAutoUpdateTickAsync();
-        sw.Stop();
 
         Assert.Equal(1, Volatile.Read(ref hotReloadCount));
         Assert.Equal(1, ctrl.Runtime.HotReloadCallCount);
         Assert.InRange(http.MaxConcurrentRequests, 2, 4);
-        Assert.True(sw.ElapsedMilliseconds < 2000, $"Expected bounded-concurrency batch near 500ms, took {sw.ElapsedMilliseconds}ms.");
+        Assert.True(
+            http.GatedRouteOpenedBeforeResponse,
+            "Expected at least one fast route to complete before /sub-active responded (no head-of-line blocking).");
         Assert.Equal(activeSub.Id, ctrl.Store.ActiveSubId);
         Assert.Equal(RuntimeConsistencyState.Synced, ctrl.ConsistencyState);
 

@@ -1,6 +1,7 @@
 #Requires -Version 7.0
 param(
-    [switch]$InstallModule
+    [switch]$InstallModule,
+    [string]$PSScriptAnalyzerVersion
 )
 
 Set-StrictMode -Version Latest
@@ -16,7 +17,23 @@ try {
         throw "dotnet format failed with exit code $LASTEXITCODE."
     }
 
-    if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptAnalyzerVersion)) {
+        $requiredVersion = [version]$PSScriptAnalyzerVersion
+        $installedModule = Get-Module -ListAvailable -Name PSScriptAnalyzer |
+            Where-Object { $_.Version -eq $requiredVersion } |
+            Select-Object -First 1
+        if ($null -eq $installedModule) {
+            if ($InstallModule) {
+                Write-Host "Installing PSScriptAnalyzer $PSScriptAnalyzerVersion module for current user..." -ForegroundColor Cyan
+                Install-Module -Name PSScriptAnalyzer -RequiredVersion $PSScriptAnalyzerVersion -Scope CurrentUser -Force -SkipPublisherCheck
+            } else {
+                throw "PSScriptAnalyzer $PSScriptAnalyzerVersion module is not installed. Install it locally with: Install-Module -Name PSScriptAnalyzer -RequiredVersion $PSScriptAnalyzerVersion -Scope CurrentUser -Force (or re-run with -InstallModule)."
+            }
+        }
+
+        Remove-Module -Name PSScriptAnalyzer -Force -ErrorAction SilentlyContinue
+        Import-Module -Name PSScriptAnalyzer -RequiredVersion $PSScriptAnalyzerVersion -Force
+    } elseif (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
         if ($InstallModule) {
             Write-Host "Installing PSScriptAnalyzer module for current user..." -ForegroundColor Cyan
             Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck

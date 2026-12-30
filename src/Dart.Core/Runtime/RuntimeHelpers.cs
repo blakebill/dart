@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
@@ -879,5 +880,132 @@ public static class PolicyGroupRenderHelper {
             for (var j = 0; j < choices.Count; j++) hc.Add(choices[j]);
         }
         return hc.ToHashCode();
+    }
+}
+
+public static class ProfilesRenderHelper {
+    public static int ComputeSubscriptionsStructuralHash(
+        IReadOnlyList<SubscriptionMetadata> subs, string lang, int themeKey) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(lang, themeKey, subs.Count));
+        for (var i = 0; i < subs.Count; i++) hc.Add(subs[i].Id);
+        return hc.ToHashCode();
+    }
+
+    public static int ComputeSubscriptionStateHash(
+        SubscriptionMetadata sub, bool isActive, bool isUpdating, NodeDropDiagnostics? dropDiag) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(isActive, isUpdating, sub.Id, sub.Name, sub.Url, sub.NodeCount, sub.ProviderCount, sub.AutoUpdateMinutes));
+        hc.Add(HashCode.Combine(sub.UpdatedAt, sub.CanRollback, sub.MetadataRevision, sub.ContentRevision,
+            sub.UpdateViaProxy, sub.ConfigHash, !string.IsNullOrWhiteSpace(sub.OverrideYaml), sub.WebPageUrl));
+        var ui = sub.UserInfo;
+        var reasonSig = 0;
+        if (dropDiag is { ReasonCounts.Count: > 0 }) {
+            foreach (var (k, v) in dropDiag.ReasonCounts)
+                reasonSig ^= HashCode.Combine(k, v);
+        }
+        hc.Add(HashCode.Combine(ui?.Upload, ui?.Download, ui?.Total, ui?.Expire,
+            dropDiag?.SkippedCount ?? 0, dropDiag?.Source ?? "", reasonSig));
+        return hc.ToHashCode();
+    }
+
+    public static int ComputeLocalNodesStructuralHash(
+        IReadOnlyList<CustomNodeRecord> nodes, bool en, int themeKey) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(en, themeKey, nodes.Count));
+        for (var i = 0; i < nodes.Count; i++) hc.Add(nodes[i].Id);
+        return hc.ToHashCode();
+    }
+
+    public static int ComputeLocalNodeContentHash(ProxyNode n) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(n.Name, n.Type, n.Server, n.Port, n.AlterId, n.Tls, n.Udp, n.SkipCertVerify));
+        hc.Add(HashCode.Combine(n.MinIdleSession, n.PortHopInterval, n.ProviderName, n.Cipher, n.Password, n.Uuid, n.Username, n.AuthStr));
+        hc.Add(HashCode.Combine(n.Flow, n.Network, n.Plugin, n.Obfs, n.Up, n.Down, n.IdleCheck, n.PacketEncoding));
+        hc.Add(HashCode.Combine(n.Servername, n.ClientFingerprint, n.ObfsPassword, n.CongestionControl,
+            n.UdpRelayMode, n.IdleTimeout, n.DialerProxy, n.GrpcOpts?.ServiceName));
+        hc.Add(HashCode.Combine(n.Reality?.PublicKey, n.Reality?.ShortId, n.WsOpts?.Path, n.H2Opts?.Path));
+        AddStringList(ref hc, n.Alpn);
+        AddStringList(ref hc, n.H2Opts?.Host);
+        AddStringDict(ref hc, n.WsOpts?.Headers);
+        AddJsonDict(ref hc, n.PluginOpts);
+        AddJsonDict(ref hc, n.RawProxy);
+        return hc.ToHashCode();
+    }
+
+    public static int ComputeLocalNodeStateHash(CustomNodeRecord rec, int contentHash) =>
+        HashCode.Combine(rec.Id, rec.Enabled, contentHash);
+
+    public static int ComputeLocalNodeStateHash(CustomNodeRecord rec) =>
+        ComputeLocalNodeStateHash(rec, ComputeLocalNodeContentHash(rec.Node));
+
+    public static void ReconcileKeyedSlots<TItem, TSlot>(
+        IReadOnlyList<TItem> items,
+        List<TSlot> slots,
+        Dictionary<string, TSlot> slotById,
+        Func<TItem, string> getItemId,
+        Func<TSlot, string> getSlotId,
+        Func<TItem, TSlot> createSlot,
+        Action<int, TSlot> insertVisual,
+        Action<int> removeVisualAt,
+        Action<int, int> moveVisual,
+        Action<TSlot, TItem> syncSlot) {
+        var incomingIds = new HashSet<string>(items.Count, StringComparer.Ordinal);
+        for (var i = 0; i < items.Count; i++) incomingIds.Add(getItemId(items[i]));
+
+        for (var i = slots.Count - 1; i >= 0; i--) {
+            var existingId = getSlotId(slots[i]);
+            if (!incomingIds.Contains(existingId)) {
+                slots.RemoveAt(i);
+                slotById.Remove(existingId);
+                removeVisualAt(i);
+            }
+        }
+
+        for (var i = 0; i < items.Count; i++) {
+            var item = items[i];
+            var id = getItemId(item);
+            if (i < slots.Count && string.Equals(getSlotId(slots[i]), id, StringComparison.Ordinal)) {
+                syncSlot(slots[i], item);
+                continue;
+            }
+            if (slotById.TryGetValue(id, out var existing)) {
+                var oldIdx = -1;
+                for (var j = i + 1; j < slots.Count; j++) {
+                    if (ReferenceEquals(slots[j], existing)) { oldIdx = j; break; }
+                }
+                if (oldIdx >= 0) {
+                    slots.RemoveAt(oldIdx);
+                    slots.Insert(i, existing);
+                    moveVisual(oldIdx, i);
+                    syncSlot(existing, item);
+                    continue;
+                }
+            }
+            var created = createSlot(item);
+            slots.Insert(i, created);
+            slotById[id] = created;
+            insertVisual(i, created);
+        }
+    }
+
+    private static void AddStringList(ref HashCode hc, List<string>? list) {
+        if (list == null) { hc.Add(-1); return; }
+        hc.Add(list.Count);
+        for (var i = 0; i < list.Count; i++) hc.Add(list[i]);
+    }
+
+    private static void AddStringDict(ref HashCode hc, Dictionary<string, string>? dict) {
+        if (dict == null) { hc.Add(-1); return; }
+        var sig = 0;
+        foreach (var (k, v) in dict) sig ^= HashCode.Combine(k, v);
+        hc.Add(HashCode.Combine(dict.Count, sig));
+    }
+
+    private static void AddJsonDict(ref HashCode hc, Dictionary<string, JsonElement>? dict) {
+        if (dict == null) { hc.Add(-1); return; }
+        var sig = 0;
+        foreach (var (k, v) in dict) sig ^= HashCode.Combine(k, v.ValueKind, v.GetRawText());
+        hc.Add(HashCode.Combine(dict.Count, sig));
     }
 }

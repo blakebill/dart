@@ -524,12 +524,18 @@ public static class UiKit {
         if (a11yName != null) SetA11y(sw, a11yName); return sw;
     }
     internal static ToggleSwitch CreateGuardedToggle(bool isOn, string a11yName, HashSet<string> inFlight, string id,
-        Func<bool?> readAuth, Func<bool, Task> onToggle, DartController ctrl, Action? onFinally = null, bool syncInFinally = false) {
+        Func<bool?> readAuth, Func<bool, Task> onToggle, DartController ctrl, Action? onFinally = null, bool syncInFinally = false) =>
+        CreateGuardedToggle(isOn, a11yName, inFlight, id, readAuth, onToggle, ctrl, out _, onFinally, syncInFinally);
+    internal static ToggleSwitch CreateGuardedToggle(bool isOn, string a11yName, HashSet<string> inFlight, string id,
+        Func<bool?> readAuth, Func<bool, Task> onToggle, DartController ctrl, out Action<bool> setOn,
+        Action? onFinally = null, bool syncInFinally = false) {
         var (suppress, sw) = (false, MakeToggleSwitch(isOn, a11yName));
         void SetOn(bool v) {
+            if (sw.IsOn == v) return;
             suppress = true;
             try { sw.IsOn = v; } finally { suppress = false; }
         }
+        setOn = SetOn;
         sw.Toggled += async (_, _) => {
             if (suppress) return;
             var want = sw.IsOn;

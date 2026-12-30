@@ -3396,4 +3396,237 @@ public sealed class HotPathBenchmarkTests : IDisposable
             newRebuilds, newCardAllocs, newRadioAllocs);
         _output.WriteLine(md.ToString());
     }
+
+    private sealed class BenchSubSlot(string id, int stateHash)
+    {
+        public string Id { get; } = id;
+        public int StateHash { get; set; } = stateHash;
+    }
+
+    private sealed class BenchLocalSlot(string id, int contentHash, int stateHash, bool canShare)
+    {
+        public string Id { get; } = id;
+        public int ContentHash { get; set; } = contentHash;
+        public int StateHash { get; set; } = stateHash;
+        public bool CanShare { get; set; } = canShare;
+    }
+
+    [Fact]
+    public void ProfilesRenderHelper_Benchmark_InPlaceCardUpdates_500Subs_2000LocalNodes()
+    {
+        // 1. 500 remote subscriptions (AppStore.MaxSubscriptions)
+        const int subCount = AppStore.MaxSubscriptions;
+        var subs = new List<SubscriptionMetadata>(subCount);
+        for (var i = 0; i < subCount; i++)
+        {
+            subs.Add(new SubscriptionMetadata
+            {
+                Id = $"sub-{i:000}",
+                Name = $"Subscription {i:000}",
+                Url = $"https://provider.example.com/sub/{i:000}",
+                NodeCount = 60 + (i % 40),
+                ProviderCount = i % 4,
+                AutoUpdateMinutes = i % 2 == 0 ? 120 : 0,
+                UpdatedAt = 1_700_000_000L + i * 60,
+                WebPageUrl = i % 5 == 0 ? $"https://panel.example.com/{i:000}" : null,
+                UserInfo = new SubscriptionUserInfo
+                {
+                    Upload = 1024L * 1024L * (i + 1),
+                    Download = 4096L * 1024L * (i + 1),
+                    Total = 100L * 1024L * 1024L * 1024L,
+                    Expire = 1_800_000_000L + i * 3600
+                }
+            });
+        }
+
+        var activeId = subs[0].Id;
+        var subSlots = new List<BenchSubSlot>(subCount);
+        for (var i = 0; i < subCount; i++)
+        {
+            var sh = ProfilesRenderHelper.ComputeSubscriptionStateHash(subs[i], subs[i].Id == activeId, false, null);
+            subSlots.Add(new BenchSubSlot(subs[i].Id, sh));
+        }
+        var subStructBase = ProfilesRenderHelper.ComputeSubscriptionsStructuralHash(subs, "en", 1);
+        var untouchedSubSlot = subSlots[subCount - 1];
+
+        static int ComputeLegacySubsHash(IReadOnlyList<SubscriptionMetadata> list, string active)
+        {
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine("en", 1, active));
+            for (var i = 0; i < list.Count; i++)
+            {
+                var s = list[i];
+                hc.Add(HashCode.Combine(s.Id, s.Name, s.Url, s.NodeCount, s.ProviderCount, s.AutoUpdateMinutes, s.UpdatedAt, s.CanRollback));
+                hc.Add(HashCode.Combine(s.MetadataRevision, s.ContentRevision, s.UpdateViaProxy, s.ConfigHash, false, !string.IsNullOrWhiteSpace(s.OverrideYaml), s.WebPageUrl));
+                hc.Add(HashCode.Combine(s.UserInfo?.Upload, s.UserInfo?.Download, s.UserInfo?.Total, s.UserInfo?.Expire, 0, ""));
+            }
+            return hc.ToHashCode();
+        }
+
+        var legacySubHash = ComputeLegacySubsHash(subs, activeId);
+        int legacySubRebuilds = 0, legacySubCardBuilds = 0;
+        int newSubRebuilds = 0, newSubCardUpdates = 0;
+
+        void RunLegacySubPass(string curActive)
+        {
+            var h = ComputeLegacySubsHash(subs, curActive);
+            if (h != legacySubHash)
+            {
+                legacySubHash = h;
+                legacySubRebuilds++;
+                legacySubCardBuilds += subs.Count;
+            }
+        }
+
+        void RunNewSubPass(string curActive)
+        {
+            var shStruct = ProfilesRenderHelper.ComputeSubscriptionsStructuralHash(subs, "en", 1);
+            if (shStruct != subStructBase)
+            {
+                newSubRebuilds++;
+                return;
+            }
+            for (var i = 0; i < subs.Count; i++)
+            {
+                var sh = ProfilesRenderHelper.ComputeSubscriptionStateHash(subs[i], subs[i].Id == curActive, false, null);
+                if (sh != subSlots[i].StateHash)
+                {
+                    subSlots[i].StateHash = sh;
+                    newSubCardUpdates++;
+                }
+            }
+        }
+
+        // Interaction 1: Refresh 1 subscription
+        subs[10].UpdatedAt += 300;
+        subs[10].NodeCount += 2;
+        RunLegacySubPass(activeId);
+        RunNewSubPass(activeId);
+
+        // Interaction 2: Switch active subscription (0 -> 1)
+        activeId = subs[1].Id;
+        RunLegacySubPass(activeId);
+        RunNewSubPass(activeId);
+
+        // Interaction 3: Toggle UpdateViaProxy on 1 subscription
+        subs[25].UpdateViaProxy = !subs[25].UpdateViaProxy;
+        RunLegacySubPass(activeId);
+        RunNewSubPass(activeId);
+
+        Assert.Equal(3, legacySubRebuilds);
+        Assert.Equal(subCount * 3, legacySubCardBuilds);
+        Assert.Equal(0, newSubRebuilds);
+        Assert.Equal(4, newSubCardUpdates); // 1 refresh + 2 active switch + 1 toggle
+        Assert.True(ReferenceEquals(untouchedSubSlot, subSlots[subCount - 1]));
+
+        // 2. 2,000 local custom nodes (AppStore.MaxCustomNodes)
+        const int nodeCount = AppStore.MaxCustomNodes;
+        var nodes = new List<CustomNodeRecord>(nodeCount);
+        for (var i = 0; i < nodeCount; i++)
+        {
+            nodes.Add(new CustomNodeRecord
+            {
+                Id = $"local-{i:0000}",
+                Enabled = true,
+                UpdatedAt = 1_700_000_000L + i,
+                Node = new ProxyNode
+                {
+                    Name = $"Custom Node {i:0000}",
+                    Type = (i % 3) switch { 0 => "vless", 1 => "trojan", _ => "ss" },
+                    Server = $"node{i:0000}.edge.example",
+                    Port = 443,
+                    Uuid = "00000000-0000-0000-0000-000000000001",
+                    Password = $"secret-{i:0000}",
+                    Cipher = "aes-256-gcm",
+                    Tls = i % 3 == 0 ? true : null,
+                    Servername = i % 3 == 0 ? "www.microsoft.com" : null
+                }
+            });
+        }
+
+        var localSlots = new List<BenchLocalSlot>(nodeCount);
+        for (var i = 0; i < nodeCount; i++)
+        {
+            var ch = ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[i].Node);
+            var sh = ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[i], ch);
+            localSlots.Add(new BenchLocalSlot(nodes[i].Id, ch, sh, ShareLinkParser.TryBuildShareLink(nodes[i].Node, out _)));
+        }
+        var localStructBase = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1);
+        var untouchedLocalSlot = localSlots[nodeCount - 1];
+
+        int legacyLocalShareChecks = 0, legacyLocalCardBuilds = 0;
+        var beforeLocalMs = MeasureMedianMs(() =>
+        {
+            nodes[0].Enabled = !nodes[0].Enabled;
+            var checks = 0;
+            var builds = 0;
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                builds++;
+                if (ShareLinkParser.TryBuildShareLink(nodes[i].Node, out _)) checks++;
+            }
+            legacyLocalCardBuilds = builds;
+            legacyLocalShareChecks = checks;
+        }, warmup: 2, runs: 9);
+
+        int newLocalRebuilds = 0, newLocalCardUpdates = 0, newLocalShareChecks = 0;
+        var afterLocalMs = MeasureMedianMs(() =>
+        {
+            nodes[0].Enabled = !nodes[0].Enabled;
+            var structHash = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1);
+            if (structHash != localStructBase)
+            {
+                newLocalRebuilds++;
+                return;
+            }
+            var updates = 0;
+            var checks = 0;
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                var rec = nodes[i];
+                var ch = ProfilesRenderHelper.ComputeLocalNodeContentHash(rec.Node);
+                var sh = ProfilesRenderHelper.ComputeLocalNodeStateHash(rec, ch);
+                var slot = localSlots[i];
+                if (sh == slot.StateHash) continue;
+                slot.StateHash = sh;
+                updates++;
+                if (ch != slot.ContentHash)
+                {
+                    slot.ContentHash = ch;
+                    slot.CanShare = ShareLinkParser.TryBuildShareLink(rec.Node, out _);
+                    checks++;
+                }
+            }
+            newLocalCardUpdates = updates;
+            newLocalShareChecks = checks;
+        }, warmup: 2, runs: 9);
+
+        Assert.Equal(nodeCount, legacyLocalCardBuilds);
+        Assert.Equal(nodeCount, legacyLocalShareChecks);
+        Assert.Equal(0, newLocalRebuilds);
+        Assert.Equal(1, newLocalCardUpdates);
+        Assert.Equal(0, newLocalShareChecks);
+        Assert.True(ReferenceEquals(untouchedLocalSlot, localSlots[nodeCount - 1]));
+        Assert.True(afterLocalMs < beforeLocalMs,
+            $"Expected keyed in-place local node toggle P50 ({afterLocalMs:0.000}ms) < legacy full rebuild P50 ({beforeLocalMs:0.000}ms).");
+
+        var md = new StringBuilder();
+        md.AppendLine("### ProfilesView In-Place Keyed Card Sync Benchmark (500 Subs / 2,000 Local Nodes)");
+        md.AppendLine();
+        md.AppendLine("| Dataset | Mode | Full Rebuilds | Card Updates | TryBuildShareLink Calls | Median (ms) |");
+        md.AppendLine("| --- | --- | ---: | ---: | ---: | ---: |");
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 500 Subscriptions (3 ops) | Before (SyncStaticList) | {0} | {1} | 0 | - |\n",
+            legacySubRebuilds, legacySubCardBuilds);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 500 Subscriptions (3 ops) | After (Keyed in-place) | {0} | {1} | 0 | - |\n",
+            newSubRebuilds, newSubCardUpdates);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 2,000 Local Nodes (1 toggle) | Before (SyncStaticList) | 1 | {0} | {1} | {2:0.000} |\n",
+            legacyLocalCardBuilds, legacyLocalShareChecks, beforeLocalMs);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 2,000 Local Nodes (1 toggle) | After (Keyed in-place) | {0} | {1} | {2} | {3:0.000} |\n",
+            newLocalRebuilds, newLocalCardUpdates, newLocalShareChecks, afterLocalMs);
+        _output.WriteLine(md.ToString());
+    }
 }

@@ -5837,6 +5837,306 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal("Node-A-Sync", Assert.Single(history.Load("profile-a")!.Nodes).Name);
     }
 
+    [Fact]
+    public void AppStore_RemoteRuleSetPayloadCache_WarmHitsInvalidationRollbackTrimAndIsolation()
+    {
+        var caseDir = Path.Combine(_tempDir, "crs-payload-cache");
+        var store = new AppStore(caseDir);
+
+        for (var i = 0; i < 3; i++)
+        {
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"crs-{i}",
+                Name = $"RuleSet-{i}",
+                Url = $"https://rules.example.com/set-{i}.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = [$"DOMAIN-SUFFIX,r{i}-a.example.org,PROXY", $"DOMAIN-SUFFIX,r{i}-b.example.org,PROXY"]
+            });
+        }
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-disabled",
+            Name = "DisabledSet",
+            Url = "https://rules.example.com/disabled.txt",
+            Enabled = false,
+            Target = "direct",
+            Rules = ["DOMAIN-SUFFIX,disabled.example.org,DIRECT"]
+        });
+
+        // TrimMemoryCache clears cached rule-set payloads and forces cold reload from disk
+        store.TrimMemoryCache();
+        Assert.Equal(0, store.CachedRuleSetCountForTest);
+        Assert.Equal(0, store.CachedRuleSetLineCountForTest);
+
+        var reads0 = store.RemoteRuleSetReadCountForTest;
+        var coldSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(3, coldSnap.EnabledCustomRuleSets.Count);
+        Assert.Equal(reads0 + 3, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(3, store.CachedRuleSetCountForTest);
+        Assert.Equal(6, store.CachedRuleSetLineCountForTest);
+
+        // Warm CaptureConfigBuildSnapshot: 0 disk reads, 0 pinned files, identical rules
+        var readsBeforeWarm = store.RemoteRuleSetReadCountForTest;
+        int pinnedDuringWarm = -1;
+        store.AfterSnapshotLockBeforeHydrateHookForTest = () => pinnedDuringWarm = store.PinnedSnapshotFileCount;
+        StoreConfigBuildSnapshot warmSnap;
+        try
+        {
+            warmSnap = store.CaptureConfigBuildSnapshot();
+        }
+        finally
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+        }
+        Assert.Equal(0, pinnedDuringWarm);
+        Assert.Equal(readsBeforeWarm, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(coldSnap.EnabledCustomRuleSets.Count, warmSnap.EnabledCustomRuleSets.Count);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(coldSnap.EnabledCustomRuleSets[i].Rules, warmSnap.EnabledCustomRuleSets[i].Rules);
+
+        // Caller mutation isolation on CaptureConfigBuildSnapshot and GetCustomRuleSet
+        warmSnap.EnabledCustomRuleSets[0].Rules.Add("DOMAIN-SUFFIX,mutated-snap.example.org,REJECT");
+        warmSnap.EnabledCustomRuleSets[0].Rules[0] = "CORRUPTED";
+        var fetched0 = store.GetCustomRuleSet("crs-0");
+        Assert.NotNull(fetched0);
+        Assert.Equal(readsBeforeWarm, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r0-a.example.org,PROXY", "DOMAIN-SUFFIX,r0-b.example.org,PROXY"], fetched0!.Rules);
+        fetched0.Rules.Clear();
+
+        var verifySnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeWarm, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r0-a.example.org,PROXY", "DOMAIN-SUFFIX,r0-b.example.org,PROXY"], verifySnap.EnabledCustomRuleSets[0].Rules);
+
+        // GetCustomRuleSetPreviewRules hits warm cache with 0 disk reads
+        var preview = store.GetCustomRuleSetPreviewRules(4, enabledOnly: true);
+        Assert.Equal(readsBeforeWarm, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(
+            [
+                "DOMAIN-SUFFIX,r0-a.example.org,PROXY",
+                "DOMAIN-SUFFIX,r0-b.example.org,PROXY",
+                "DOMAIN-SUFFIX,r1-a.example.org,PROXY",
+                "DOMAIN-SUFFIX,r1-b.example.org,PROXY"
+            ],
+            preview);
+
+        // Cache miss on disabled rule-set loads once from disk, then serves from cache
+        var disabled1 = store.GetCustomRuleSet("crs-disabled");
+        Assert.NotNull(disabled1);
+        Assert.Equal(readsBeforeWarm + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,disabled.example.org,DIRECT"], disabled1!.Rules);
+        var disabled2 = store.GetCustomRuleSet("crs-disabled");
+        Assert.Equal(readsBeforeWarm + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,disabled.example.org,DIRECT"], disabled2!.Rules);
+
+        // Single-entry update via SaveCustomRuleSet updates cache without causing disk reads on unchanged sets
+        var readsBeforeSave = store.RemoteRuleSetReadCountForTest;
+        var updatedInputRules = new List<string> { "DOMAIN-SUFFIX,r1-updated.example.org,PROXY" };
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-1",
+            Name = "RuleSet-1",
+            Url = "https://rules.example.com/set-1.txt",
+            Enabled = true,
+            Target = "proxy",
+            Rules = updatedInputRules
+        });
+        updatedInputRules.Add("DOMAIN-SUFFIX,post-save-caller-mutation.example.org,REJECT");
+
+        var afterSaveSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeSave, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-updated.example.org,PROXY"], afterSaveSnap.EnabledCustomRuleSets.Single(c => c.Id == "crs-1").Rules);
+        Assert.Equal(["DOMAIN-SUFFIX,r0-a.example.org,PROXY", "DOMAIN-SUFFIX,r0-b.example.org,PROXY"], afterSaveSnap.EnabledCustomRuleSets.Single(c => c.Id == "crs-0").Rules);
+
+        // Single-entry refresh via TryCommitCustomRuleSetRefresh reuses cache for previous and updates cache
+        var readsBeforeRefresh = store.RemoteRuleSetReadCountForTest;
+        Assert.True(store.TryBeginCustomRuleSetRefresh("crs-1", 1000, out var ticket));
+        Assert.True(store.TryCommitCustomRuleSetRefresh(
+            ticket,
+            ["DOMAIN-SUFFIX,r1-refreshed-1.example.org,PROXY", "DOMAIN-SUFFIX,r1-refreshed-2.example.org,PROXY"],
+            error: null,
+            updatedAt: 2000,
+            out var refreshStatus,
+            out var prevCrs,
+            out var savedCrs));
+        Assert.Equal(RefreshCommitStatus.Committed, refreshStatus);
+        Assert.Equal(readsBeforeRefresh, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-updated.example.org,PROXY"], prevCrs!.Rules);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-refreshed-1.example.org,PROXY", "DOMAIN-SUFFIX,r1-refreshed-2.example.org,PROXY"], savedCrs!.Rules);
+
+        var afterRefreshSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeRefresh, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-refreshed-1.example.org,PROXY", "DOMAIN-SUFFIX,r1-refreshed-2.example.org,PROXY"],
+            afterRefreshSnap.EnabledCustomRuleSets.Single(c => c.Id == "crs-1").Rules);
+
+        // Rollback via TryRollbackCustomRuleSetContent updates cache and serves rolled-back rules with 0 disk reads
+        Assert.True(store.TryRollbackCustomRuleSetContent(
+            "crs-1", savedCrs.ObjectGeneration, savedCrs.ContentRevision, prevCrs, out var restored));
+        Assert.NotNull(restored);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-updated.example.org,PROXY"], restored!.Rules);
+        var afterRollbackSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeRefresh, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,r1-updated.example.org,PROXY"],
+            afterRollbackSnap.EnabledCustomRuleSets.Single(c => c.Id == "crs-1").Rules);
+
+        // RemoveCustomRuleSet evicts removed entry from cache
+        var countBeforeRemove = store.CachedRuleSetCountForTest;
+        Assert.True(store.RemoveCustomRuleSet("crs-2"));
+        Assert.Equal(countBeforeRemove - 1, store.CachedRuleSetCountForTest);
+        var afterRemoveSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeRefresh, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(2, afterRemoveSnap.EnabledCustomRuleSets.Count);
+
+        // ReplaceSnapshot clears cache so stale entries are never served
+        store.ReplaceSnapshot(new BackupData
+        {
+            CustomRuleSets =
+            [
+                new HydratedCustomRuleSet
+                {
+                    Id = "crs-0",
+                    Name = "Replaced-0",
+                    Url = "https://rules.example.com/replaced-0.txt",
+                    Enabled = true,
+                    Target = "proxy",
+                    Rules = ["DOMAIN-SUFFIX,replaced-0.example.org,PROXY"]
+                }
+            ]
+        });
+        Assert.Equal(0, store.CachedRuleSetCountForTest);
+        var readsBeforeReplacedSnap = store.RemoteRuleSetReadCountForTest;
+        var replacedSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeReplacedSnap + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,replaced-0.example.org,PROXY"], Assert.Single(replacedSnap.EnabledCustomRuleSets).Rules);
+        var replacedWarmSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeReplacedSnap + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,replaced-0.example.org,PROXY"], Assert.Single(replacedWarmSnap.EnabledCustomRuleSets).Rules);
+
+        // Final TrimMemoryCache empties cache and forces reload from disk
+        store.TrimMemoryCache();
+        Assert.Equal(0, store.CachedRuleSetCountForTest);
+        var afterFinalTrimSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsBeforeReplacedSnap + 2, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN-SUFFIX,replaced-0.example.org,PROXY"], Assert.Single(afterFinalTrimSnap.EnabledCustomRuleSets).Rules);
+    }
+
+    [Fact]
+    public void AppStore_RemoteRuleSetPayloadCache_EnforcesBoundedLruEvictionAndRejectsStaleHydration()
+    {
+        var caseDir = Path.Combine(_tempDir, "crs-payload-cache-lru");
+        var store = new AppStore(caseDir);
+        store.MaxCachedRuleSetEntriesForTest = 2;
+
+        for (var i = 0; i < 3; i++)
+        {
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = $"lru-{i}",
+                Name = $"Lru-{i}",
+                Url = $"https://rules.example.com/lru-{i}.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = [$"DOMAIN-SUFFIX,lru{i}-1.example.org,PROXY", $"DOMAIN-SUFFIX,lru{i}-2.example.org,PROXY"]
+            });
+        }
+
+        // Entry cap = 2: lru-0 was evicted; lru-1 and lru-2 remain cached
+        Assert.Equal(2, store.CachedRuleSetCountForTest);
+        var reads0 = store.RemoteRuleSetReadCountForTest;
+
+        // Touch lru-1 (hit -> moves to MRU, 0 disk reads)
+        Assert.NotNull(store.GetCustomRuleSet("lru-1"));
+        Assert.Equal(reads0, store.RemoteRuleSetReadCountForTest);
+
+        // Load lru-0 (miss -> 1 disk read, evicts lru-2 while keeping lru-1)
+        Assert.NotNull(store.GetCustomRuleSet("lru-0"));
+        Assert.Equal(reads0 + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(2, store.CachedRuleSetCountForTest);
+
+        // lru-1 is still cached (0 disk reads), lru-2 was evicted (1 disk read)
+        Assert.NotNull(store.GetCustomRuleSet("lru-1"));
+        Assert.Equal(reads0 + 1, store.RemoteRuleSetReadCountForTest);
+        Assert.NotNull(store.GetCustomRuleSet("lru-2"));
+        Assert.Equal(reads0 + 2, store.RemoteRuleSetReadCountForTest);
+
+        // Line cap enforcement + oversized single rule-set handling
+        store.TrimMemoryCache();
+        store.MaxCachedRuleSetEntriesForTest = AppStore.DefaultMaxCachedRuleSetEntries;
+        store.MaxCachedRuleSetLinesForTest = 5;
+
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "lines-a",
+            Name = "LinesA",
+            Url = "https://rules.example.com/lines-a.txt",
+            Enabled = true,
+            Target = "proxy",
+            Rules = ["DOMAIN,a1.example.org,PROXY", "DOMAIN,a2.example.org,PROXY", "DOMAIN,a3.example.org,PROXY"]
+        });
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "lines-b",
+            Name = "LinesB",
+            Url = "https://rules.example.com/lines-b.txt",
+            Enabled = true,
+            Target = "proxy",
+            Rules = ["DOMAIN,b1.example.org,PROXY", "DOMAIN,b2.example.org,PROXY", "DOMAIN,b3.example.org,PROXY"]
+        });
+        // lines-a (3 lines) evicted to fit lines-b (3 lines) under cap 5
+        Assert.Equal(1, store.CachedRuleSetCountForTest);
+        Assert.Equal(3, store.CachedRuleSetLineCountForTest);
+
+        // Oversized single entry (6 lines > cap 5) is skipped without evicting existing cached entries
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "lines-oversized",
+            Name = "Oversized",
+            Url = "https://rules.example.com/lines-oversized.txt",
+            Enabled = false,
+            Target = "proxy",
+            Rules = ["DOMAIN,o1.example.org,PROXY", "DOMAIN,o2.example.org,PROXY", "DOMAIN,o3.example.org,PROXY",
+                     "DOMAIN,o4.example.org,PROXY", "DOMAIN,o5.example.org,PROXY", "DOMAIN,o6.example.org,PROXY"]
+        });
+        Assert.Equal(1, store.CachedRuleSetCountForTest);
+        Assert.Equal(3, store.CachedRuleSetLineCountForTest);
+
+        // Concurrent stale hydration must not overwrite a newer cache entry
+        store.MaxCachedRuleSetLinesForTest = AppStore.DefaultMaxCachedRuleSetLines;
+        store.TrimMemoryCache();
+        store.AfterSnapshotLockBeforeHydrateHookForTest = () =>
+        {
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "lines-a",
+                Name = "LinesA",
+                Url = "https://rules.example.com/lines-a.txt",
+                Enabled = true,
+                Target = "proxy",
+                Rules = ["DOMAIN,a-newer.example.org,PROXY"]
+            });
+        };
+        StoreConfigBuildSnapshot racingSnap;
+        try
+        {
+            racingSnap = store.CaptureConfigBuildSnapshot();
+        }
+        finally
+        {
+            store.AfterSnapshotLockBeforeHydrateHookForTest = null;
+        }
+        // The racing snapshot saw the pinned pre-mutation rules
+        Assert.Equal(["DOMAIN,a1.example.org,PROXY", "DOMAIN,a2.example.org,PROXY", "DOMAIN,a3.example.org,PROXY"],
+            racingSnap.EnabledCustomRuleSets.Single(c => c.Id == "lines-a").Rules);
+
+        // Subsequent warm snapshot must serve the newer cached rules with 0 disk reads
+        var readsAfterRace = store.RemoteRuleSetReadCountForTest;
+        var postRaceSnap = store.CaptureConfigBuildSnapshot();
+        Assert.Equal(readsAfterRace, store.RemoteRuleSetReadCountForTest);
+        Assert.Equal(["DOMAIN,a-newer.example.org,PROXY"],
+            postRaceSnap.EnabledCustomRuleSets.Single(c => c.Id == "lines-a").Rules);
+    }
+
     public void Dispose()
     {
         try

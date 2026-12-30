@@ -47,24 +47,24 @@ public sealed class BackupRestoreService(
             var expectedTargetManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(prepared.Document.Data).ToToken();
             var prevManifest = BackupManifestVerifier.ComputeFromStore(_store).ManifestToken;
             var protectedFiles = _store.GetReferencedPayloadFiles();
-            var jRec = _transactions.Begin("RestoreBackup", expectedTargetActive, prevActive, expectedTargetActive,
+            var jRec = await CA(_transactions.BeginAsync("RestoreBackup", expectedTargetActive, prevActive, expectedTargetActive,
                 "ApplyingExternal", protectedFiles: protectedFiles, previousRevision: prevManifest, targetRevision: expectedTargetManifest,
-                requiresActiveProfile: expectedTargetActive != null);
+                requiresActiveProfile: expectedTargetActive != null, ct: opCt));
             using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
             try {
                 if (wasRun) await CA(_runtime.StopUnlockedAsync(false));
                 try {
                     await CA(Task.Run(() => _backups.CommitPreparedRestore(prepared), CancellationToken.None));
-                    Try(() => _transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex"));
+                    await CA(TryAsync(() => _transactions.UpdatePhaseAsync(jRec.TransactionId, "CommittedIndex")));
                 } catch (Exception commitEx) {
-                    Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                    await CA(TryAsync(() => _transactions.UpdatePhaseAsync(jRec.TransactionId, "RollingBack")));
                     Exception? recEx = null;
                     if (wasRun && !IsCoreProcessRunning && !_runtime.ShuttingDown) {
                         using var recCts = CreateRecoveryCts(15_000);
                         try { await CA(StartCoreUnlockedAsync(recCts.Token, wasSys)); } catch (Exception ex) { recEx = ex; }
                     }
                     if (recEx != null) {
-                        Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
+                        await CA(TryAsync(() => _transactions.MarkRecoveryRequiredAsync(jRec.TransactionId, recEx.Message)));
                         _runtime.RuntimeState = CoreRuntimeState.Faulted;
                         var errMsg = Msg($"Backup restore failed and restarting the previous core also failed: {recEx.Message}",
                             $"备份恢复失败，且重新启动原内核也失败：{recEx.Message}");
@@ -79,7 +79,7 @@ public sealed class BackupRestoreService(
                     }
                     if (wasRun) _applyTracker.MarkRolledBack(
                         Msg("Backup restore failed; previous session restored.", "备份恢复失败，已恢复原运行状态。"));
-                    Try(() => _transactions.Complete(jRec.TransactionId));
+                    await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
                     txScope.Dispose();
                     RefreshRecoverySummarySnapshot();
                     RaiseStateChanged();
@@ -108,11 +108,11 @@ public sealed class BackupRestoreService(
                     }
                 } else MarkSavedPendingStartIfStopped();
                 if (startErr != null) {
-                    Try(() => _transactions.MarkRecoveryRequired(jRec.TransactionId, startErr));
+                    await CA(TryAsync(() => _transactions.MarkRecoveryRequiredAsync(jRec.TransactionId, startErr)));
                     txScope.Dispose();
                     RefreshRecoverySummarySnapshot();
                 } else {
-                    Try(() => _transactions.Complete(jRec.TransactionId));
+                    await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
                     txScope.Dispose();
                     _recovery.CompleteSupersededForExplicitOperation(
                         "RestoreBackup", null, jRec.TransactionId, "Superseded by verified backup restore.", Log);

@@ -184,16 +184,18 @@ public sealed class SubscriptionNodeService(
         HydratedSubscription rollback, bool wasRun, CancellationToken ct) {
         if (!wasRun) {
             if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration
-                && m.ContentRevision == expectedCommittedContentRevision) _history.Save(rollback);
+                && m.ContentRevision == expectedCommittedContentRevision) await CA(_history.SaveAsync(rollback, CancellationToken.None));
             MarkSavedPendingStartIfStopped();
             RaiseStateChanged();
             return;
         }
         try {
             await CA(_hooks.RestartCoreIfRunningAsync(ct));
-            if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration) _history.Save(rollback);
+            if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration)
+                await CA(_history.SaveAsync(rollback, CancellationToken.None));
         } catch (OperationSupersededException) {
-            if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration) _history.Save(rollback);
+            if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedObjectGeneration)
+                await CA(_history.SaveAsync(rollback, CancellationToken.None));
             throw;
         } catch (OperationCanceledException) when (_runtime.ShuttingDown) { throw; } catch (Exception primaryEx) {
             var rolledBack = _store.TryRollbackSubscriptionContent(
@@ -284,16 +286,16 @@ public sealed class SubscriptionNodeService(
             var mutation = new DeferredRefreshMutation(
                 affectsRuntime,
                 () => _store.TryRollbackSubscriptionContent(id, expectedGen, expectedRev, rollback, out _),
-                OnApplied: () => {
+                OnApplied: async () => {
                     _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                     if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen)
-                        _history.Save(rollback);
+                        await CA(_history.SaveAsync(rollback, CancellationToken.None));
                 },
-                OnCommittedWithoutReload: () => {
+                OnCommittedWithoutReload: async () => {
                     _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                     if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen
                         && m.ContentRevision == expectedRev)
-                        _history.Save(rollback);
+                        await CA(_history.SaveAsync(rollback, CancellationToken.None));
                 });
             if (applyImmediately) {
                 var wasRun = affectsRuntime && _runtime.ActiveOrIntended;
@@ -348,7 +350,7 @@ public sealed class SubscriptionNodeService(
                             await CA(_activation.BuildValidatedCandidateConfigAsync(cand, Cfg, validateWithCore: HasCoreBinary, ct: opCt));
                         if (!_store.TryRestoreSubscriptionContent(id, cand, out var p0, out var s0, replaceUserInfo: false))
                             throw new KeyNotFoundException("Subscription not found.");
-                        if (p0 != null) Try(() => _history.Save(p0));
+                        if (p0 != null) await CA(TryAsync(() => _history.SaveAsync(p0, CancellationToken.None)));
                         _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                         MarkSavedPendingStartIfStopped();
                         RaiseStateChanged();
@@ -359,9 +361,9 @@ public sealed class SubscriptionNodeService(
                     var prepCand = await CA(act.BuildPreparedApplyAsync(
                         cand, Cfg, validateWithCore: HasCoreBinary, isPreCommitCandidate: true, ct: opCt));
                     var (wasSys, reqSeq) = (_runtime.HasSystemProxy, _applyTracker.NextRequestSeq());
-                    var jRec = _transactions.Begin("SaveRawSubscription", id, liveMeta.ConfigHash, cand.ConfigHash,
+                    var jRec = await CA(_transactions.BeginAsync("SaveRawSubscription", id, liveMeta.ConfigHash, cand.ConfigHash,
                         "ApplyingExternal", previousRevision: liveMeta.ConfigHash, targetRevision: cand.ConfigHash,
-                        requiresActiveProfile: true);
+                        requiresActiveProfile: true, ct: opCt));
                     using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
                     try {
                         ConfigApplyTicket appliedTicket;
@@ -371,10 +373,10 @@ public sealed class SubscriptionNodeService(
                                 prepCand, opCt, null, closeConns: false, reqSeq: reqSeq, confirmApplied: false));
                         } catch (Exception applyEx) {
                             if (!_runtime.ShuttingDown) {
-                                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                                await CA(TryAsync(() => _transactions.UpdatePhaseAsync(jRec.TransactionId, "RollingBack")));
                                 await CA(act.CompensateActiveKernelUnlockedAsync(
                                     null, Cfg, wasSys, applyEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
-                            } else Try(() => _transactions.Complete(jRec.TransactionId));
+                            } else await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
                             throw;
                         }
                         try {
@@ -382,22 +384,22 @@ public sealed class SubscriptionNodeService(
                                 && !Eq(curM.ConfigHash, expectedConfigHash)) throw NewVersionConflict(id);
                             if (!_store.TryRestoreSubscriptionContent(id, cand, out var prev, out var saved, replaceUserInfo: false))
                                 throw new KeyNotFoundException("Subscription not found.");
-                            Try(() => _transactions.Complete(jRec.TransactionId));
+                            await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
                             txScope.Dispose();
                             _recovery.CompleteSupersededForExplicitOperation("SaveRawSubscription", id, jRec.TransactionId,
                                 $"Superseded by verified raw save of '{id}'.", Log);
                             await CA(ConfirmAppliedTicketAsync(appliedTicket, true, opCt));
-                            if (prev != null) Try(() => _history.Save(prev));
+                            if (prev != null) await CA(TryAsync(() => _history.SaveAsync(prev, CancellationToken.None)));
                             _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
                             RaiseStateChanged();
                             saved!.LastDropDiagnostics = dropDiag;
                             return saved;
                         } catch (Exception commitEx) {
                             if (!_runtime.ShuttingDown) {
-                                Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                                await CA(TryAsync(() => _transactions.UpdatePhaseAsync(jRec.TransactionId, "RollingBack")));
                                 await CA(act.CompensateActiveKernelUnlockedAsync(
                                     null, Cfg, wasSys, commitEx, jRec.TransactionId, releaseInFlight: txScope.Dispose));
-                            } else Try(() => _transactions.Complete(jRec.TransactionId));
+                            } else await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
                             throw;
                         }
                     } finally { txScope.Dispose(); }
@@ -412,7 +414,7 @@ public sealed class SubscriptionNodeService(
                 && !Eq(checkMeta.ConfigHash, expectedConfigHash)) throw NewVersionConflict(id);
             if (!_store.TryRestoreSubscriptionContent(id, next, out var prevStopped, out var savedStopped, replaceUserInfo: false))
                 throw new KeyNotFoundException("Subscription not found.");
-            if (prevStopped != null) Try(() => _history.Save(prevStopped));
+            if (prevStopped != null) await CA(TryAsync(() => _history.SaveAsync(prevStopped, CancellationToken.None)));
             _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
             if (!_runtime.ActiveOrIntended) MarkSavedPendingStartIfStopped();
             RaiseStateChanged();

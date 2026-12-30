@@ -56,24 +56,107 @@ public static class FileUtils {
         }
     }
 
-    public static void WriteTextAtomic(string targetPath, string content) =>
-        WriteBytesAtomic(targetPath, Utf8NoBom.GetBytes(content));
+    public static Task ReplaceFileAsync(string sourcePath, string targetPath, CancellationToken ct = default) =>
+        ReplaceFileCoreAsync(sourcePath, targetPath, static (src, dst) => File.Move(src, dst, overwrite: true), ct);
 
-    public static void WriteStreamAtomic(string targetPath, Action<Stream> writeAction) =>
-        WriteAtomicCore(targetPath, 65536, writeAction, static (fs, w) => w(fs));
+    internal static async Task ReplaceFileCoreAsync(
+        string sourcePath, string targetPath, Action<string, string> moveAction, CancellationToken ct = default) {
+        if (Path.GetDirectoryName(targetPath) is { Length: > 0 } dir) Directory.CreateDirectory(dir);
+        for (int attempt = 1, delay = 30; ; attempt++, delay *= 2) {
+            ct.ThrowIfCancellationRequested();
+            try {
+                moveAction(sourcePath, targetPath);
+                return;
+            } catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException) {
+                await Task.Delay(delay, ct).ConfigureAwait(false);
+            }
+        }
+    }
 
-    public static void WriteBytesAtomic(string targetPath, ReadOnlySpan<byte> data) =>
-        WriteAtomicCore(targetPath, 4096, data, static (fs, b) => fs.Write(b));
+    public static void WriteTextAtomic(string targetPath, string content, bool flushToDisk = true) =>
+        WriteAtomicCore(targetPath, 65536, content, static (fs, text) => WriteUtf8Streamed(fs, text), flushToDisk);
 
-    private static void WriteAtomicCore<T>(string path, int buf, T state, AtomicWriter<T> write) where T : allows ref struct {
+    public static void WriteStreamAtomic(string targetPath, Action<Stream> writeAction, bool flushToDisk = true) =>
+        WriteAtomicCore(targetPath, 65536, writeAction, static (fs, w) => w(fs), flushToDisk);
+
+    public static void WriteBytesAtomic(string targetPath, ReadOnlySpan<byte> data, bool flushToDisk = true) =>
+        WriteAtomicCore(targetPath, 4096, data, static (fs, b) => fs.Write(b), flushToDisk);
+
+    public static Task WriteTextAtomicAsync(
+        string targetPath, string content, bool flushToDisk = true, CancellationToken ct = default) =>
+        WriteAtomicCoreAsync(targetPath, 65536, content, static (fs, text, token) => WriteUtf8StreamedAsync(fs, text, token), flushToDisk, ct);
+
+    public static Task WriteStreamAtomicAsync(
+        string targetPath, Func<Stream, CancellationToken, Task> writeAction, bool flushToDisk = true, CancellationToken ct = default) =>
+        WriteAtomicCoreAsync(targetPath, 65536, writeAction, static (fs, w, token) => w(fs, token), flushToDisk, ct);
+
+    public static Task WriteBytesAtomicAsync(
+        string targetPath, ReadOnlyMemory<byte> data, bool flushToDisk = true, CancellationToken ct = default) =>
+        WriteAtomicCoreAsync(targetPath, 4096, data, static (fs, b, token) => fs.WriteAsync(b, token).AsTask(), flushToDisk, ct);
+
+    private static void WriteUtf8Streamed(Stream stream, string content) {
+        if (content.Length == 0) return;
+        var buf = ArrayPool<byte>.Shared.Rent(65536);
+        try {
+            var encoder = Utf8NoBom.GetEncoder();
+            var chars = content.AsSpan();
+            while (!chars.IsEmpty) {
+                encoder.Convert(chars, buf, flush: false, out var charsUsed, out var bytesUsed, out _);
+                if (bytesUsed > 0) stream.Write(buf, 0, bytesUsed);
+                chars = chars[charsUsed..];
+            }
+            encoder.Convert(ReadOnlySpan<char>.Empty, buf, flush: true, out _, out var finalBytes, out _);
+            if (finalBytes > 0) stream.Write(buf, 0, finalBytes);
+        } finally {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    private static async Task WriteUtf8StreamedAsync(Stream stream, string content, CancellationToken ct) {
+        if (content.Length == 0) return;
+        var buf = ArrayPool<byte>.Shared.Rent(65536);
+        try {
+            var encoder = Utf8NoBom.GetEncoder();
+            var offset = 0;
+            while (offset < content.Length) {
+                encoder.Convert(content.AsSpan(offset), buf, flush: false, out var charsUsed, out var bytesUsed, out _);
+                offset += charsUsed;
+                if (bytesUsed > 0) await stream.WriteAsync(buf.AsMemory(0, bytesUsed), ct).ConfigureAwait(false);
+            }
+            encoder.Convert(ReadOnlySpan<char>.Empty, buf, flush: true, out _, out var finalBytes, out _);
+            if (finalBytes > 0) await stream.WriteAsync(buf.AsMemory(0, finalBytes), ct).ConfigureAwait(false);
+        } finally {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    private static void WriteAtomicCore<T>(string path, int buf, T state, AtomicWriter<T> write, bool flushToDisk) where T : allows ref struct {
         if (Path.GetDirectoryName(path) is { Length: > 0 } dir) Directory.CreateDirectory(dir);
         var temp = UniqueSibling(path);
         try {
             using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, buf)) {
                 write(fs, state);
-                fs.Flush(true);
+                fs.Flush(flushToDisk);
             }
             ReplaceFile(temp, path);
+        } finally {
+            TryDelete(temp);
+        }
+    }
+
+    private static async Task WriteAtomicCoreAsync<T>(
+        string path, int buf, T state, Func<FileStream, T, CancellationToken, Task> writeAsync,
+        bool flushToDisk, CancellationToken ct) {
+        ct.ThrowIfCancellationRequested();
+        if (Path.GetDirectoryName(path) is { Length: > 0 } dir) Directory.CreateDirectory(dir);
+        var temp = UniqueSibling(path);
+        try {
+            await using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, buf, FileOptions.Asynchronous)) {
+                await writeAsync(fs, state, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
+                if (flushToDisk) fs.Flush(true);
+            }
+            await ReplaceFileAsync(temp, path, ct).ConfigureAwait(false);
         } finally {
             TryDelete(temp);
         }
@@ -489,10 +572,24 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history, T
 public sealed partial class TransactionJournal(string rootDirectory) {
     public const int CurrentVersion = 1;
     public const string JournalFileName = "pending-transactions.json";
-    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private PendingTransactionJournal? _cachedDoc;
+    private bool _cachedFileExists;
+    private long _cachedLastWriteUtcTicks;
+    private long _cachedLength;
+    private int _cacheInvalidated;
+    private long _diskReadCount;
+    private Func<Exception>? _simulatedReadFaultForTest;
 
-    internal Func<Exception>? SimulatedReadFaultForTest { get; set; }
+    internal Func<Exception>? SimulatedReadFaultForTest {
+        get => _simulatedReadFaultForTest;
+        set {
+            _simulatedReadFaultForTest = value;
+            if (value != null) Volatile.Write(ref _cacheInvalidated, 1);
+        }
+    }
     internal Func<Exception>? SimulatedWriteFaultForTest { get; set; }
+    internal long DiskReadCountForTest => Volatile.Read(ref _diskReadCount);
     public string RootDirectory { get; } = Path.GetFullPath(rootDirectory);
     public string JournalPath => Path.Combine(RootDirectory, JournalFileName);
 
@@ -507,16 +604,19 @@ public sealed partial class TransactionJournal(string rootDirectory) {
     private static PendingTransactionRecord? FindRecord(PendingTransactionJournal doc, string transactionId) =>
         doc.Records.FirstOrDefault(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal));
 
-    public PendingTransactionRecord Begin(
-        string operationType, string? resourceId = null, string? previousValue = null,
-        string? targetValue = null, string phase = "started",
-        IEnumerable<string>? protectedFiles = null, string? transactionId = null,
-        string? previousRevision = null, string? targetRevision = null,
-        bool requiresActiveProfile = false, string? failureReason = null) {
+    private static PendingTransactionJournal CloneDoc(PendingTransactionJournal doc) => new() {
+        Version = CurrentVersion,
+        Records = [.. doc.Records.Select(static r => r.Clone())],
+    };
+
+    private static PendingTransactionRecord CreateRecord(
+        string operationType, string? resourceId, string? previousValue, string? targetValue, string phase,
+        IEnumerable<string>? protectedFiles, string? transactionId, string? previousRevision, string? targetRevision,
+        bool requiresActiveProfile, string? failureReason) {
         var op = SanitizeToken(operationType, "");
         if (op.Length == 0) throw new ArgumentException("Transaction operationType is required.", nameof(operationType));
         var txId = SanitizeToken(transactionId, Guid.NewGuid().ToString("N"));
-        PendingTransactionRecord rec = new() {
+        return new() {
             TransactionId = txId,
             OperationType = op,
             ResourceId = SanitizeValue(resourceId),
@@ -531,11 +631,104 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             CreatedAtUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             RetryCount = 0,
         };
-        lock (_gate) {
+    }
+
+    private static void ApplyPhaseUpdate(
+        PendingTransactionRecord rec, string phase, IEnumerable<string>? protectedFiles, string? targetValue,
+        string? targetRevision, string? failureReason) {
+        rec.Phase = SanitizeToken(phase, rec.Phase);
+        if (protectedFiles != null) rec.ProtectedFiles = SanitizeFiles(protectedFiles);
+        if (targetValue != null) rec.TargetValue = SanitizeValue(targetValue);
+        if (targetRevision != null) rec.TargetRevision = SanitizeValue(targetRevision);
+        if (failureReason != null) rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
+    }
+
+    private static bool MatchesExpected(
+        PendingTransactionRecord? rec, string expectedPhase, string? expectedTargetValue, string? expectedTargetRevision) =>
+        rec != null
+        && string.Equals(rec.Phase, expectedPhase, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(rec.TargetValue ?? "", expectedTargetValue ?? "", StringComparison.Ordinal)
+        && string.Equals(rec.TargetRevision ?? "", expectedTargetRevision ?? "", StringComparison.Ordinal);
+
+    private void InvalidateCacheLocked() {
+        _cachedDoc = null;
+        _cachedFileExists = false;
+        _cachedLastWriteUtcTicks = 0;
+        _cachedLength = 0;
+    }
+
+    private bool TryGetCachedDocLocked(out PendingTransactionJournal doc, out bool exists, out long ticks, out long length) {
+        if (Interlocked.Exchange(ref _cacheInvalidated, 0) != 0) InvalidateCacheLocked();
+        var info = new FileInfo(JournalPath);
+        exists = info.Exists;
+        ticks = exists ? info.LastWriteTimeUtc.Ticks : 0L;
+        length = exists ? info.Length : 0L;
+        if (_cachedDoc != null
+            && _cachedFileExists == exists
+            && (!exists || (_cachedLastWriteUtcTicks == ticks && _cachedLength == length))) {
+            doc = CloneDoc(_cachedDoc);
+            return true;
+        }
+        doc = null!;
+        return false;
+    }
+
+    private void StoreCacheLocked(PendingTransactionJournal doc, bool exists, long ticks, long length) {
+        _cachedDoc = CloneDoc(doc);
+        _cachedFileExists = exists;
+        _cachedLastWriteUtcTicks = ticks;
+        _cachedLength = length;
+    }
+
+    private void UpdateCacheAfterWriteLocked(PendingTransactionJournal doc) {
+        var info = new FileInfo(JournalPath);
+        if (info.Exists) StoreCacheLocked(doc, true, info.LastWriteTimeUtc.Ticks, info.Length);
+        else InvalidateCacheLocked();
+    }
+
+    private static PendingTransactionJournal NormalizeParsed(PendingTransactionJournal parsed) {
+        parsed.Version = CurrentVersion;
+        parsed.Records = [.. (parsed.Records ?? []).Where(static r => r != null && !string.IsNullOrWhiteSpace(r.TransactionId))];
+        foreach (var r in parsed.Records) r.ProtectedFiles ??= [];
+        return parsed;
+    }
+
+    public PendingTransactionRecord Begin(
+        string operationType, string? resourceId = null, string? previousValue = null,
+        string? targetValue = null, string phase = "started",
+        IEnumerable<string>? protectedFiles = null, string? transactionId = null,
+        string? previousRevision = null, string? targetRevision = null,
+        bool requiresActiveProfile = false, string? failureReason = null) {
+        var rec = CreateRecord(operationType, resourceId, previousValue, targetValue, phase,
+            protectedFiles, transactionId, previousRevision, targetRevision, requiresActiveProfile, failureReason);
+        _gate.Wait();
+        try {
             var doc = ReadDocLocked();
-            doc.Records.RemoveAll(r => string.Equals(r.TransactionId, txId, StringComparison.Ordinal));
+            doc.Records.RemoveAll(r => string.Equals(r.TransactionId, rec.TransactionId, StringComparison.Ordinal));
             doc.Records.Add(rec);
             WriteDocLocked(doc);
+        } finally {
+            _gate.Release();
+        }
+        return rec.Clone();
+    }
+
+    public async Task<PendingTransactionRecord> BeginAsync(
+        string operationType, string? resourceId = null, string? previousValue = null,
+        string? targetValue = null, string phase = "started",
+        IEnumerable<string>? protectedFiles = null, string? transactionId = null,
+        string? previousRevision = null, string? targetRevision = null,
+        bool requiresActiveProfile = false, string? failureReason = null, CancellationToken ct = default) {
+        var rec = CreateRecord(operationType, resourceId, previousValue, targetValue, phase,
+            protectedFiles, transactionId, previousRevision, targetRevision, requiresActiveProfile, failureReason);
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try {
+            var doc = await ReadDocLockedAsync(ct).ConfigureAwait(false);
+            doc.Records.RemoveAll(r => string.Equals(r.TransactionId, rec.TransactionId, StringComparison.Ordinal));
+            doc.Records.Add(rec);
+            await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
+        } finally {
+            _gate.Release();
         }
         return rec.Clone();
     }
@@ -544,39 +737,89 @@ public sealed partial class TransactionJournal(string rootDirectory) {
         string transactionId, string phase, IEnumerable<string>? protectedFiles = null, string? targetValue = null,
         string? targetRevision = null, string? failureReason = null) {
         if (string.IsNullOrWhiteSpace(transactionId)) return false;
-        lock (_gate) {
+        _gate.Wait();
+        try {
             var doc = ReadDocLocked();
             if (FindRecord(doc, transactionId) is not { } rec) return false;
-            rec.Phase = SanitizeToken(phase, rec.Phase);
-            if (protectedFiles != null) rec.ProtectedFiles = SanitizeFiles(protectedFiles);
-            if (targetValue != null) rec.TargetValue = SanitizeValue(targetValue);
-            if (targetRevision != null) rec.TargetRevision = SanitizeValue(targetRevision);
-            if (failureReason != null) rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
+            ApplyPhaseUpdate(rec, phase, protectedFiles, targetValue, targetRevision, failureReason);
             WriteDocLocked(doc);
             return true;
+        } finally {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> UpdatePhaseAsync(
+        string transactionId, string phase, IEnumerable<string>? protectedFiles = null, string? targetValue = null,
+        string? targetRevision = null, string? failureReason = null, CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try {
+            var doc = await ReadDocLockedAsync(ct).ConfigureAwait(false);
+            if (FindRecord(doc, transactionId) is not { } rec) return false;
+            ApplyPhaseUpdate(rec, phase, protectedFiles, targetValue, targetRevision, failureReason);
+            await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
+            return true;
+        } finally {
+            _gate.Release();
         }
     }
 
     public bool MarkRecoveryRequired(string transactionId, string? failureReason) {
         if (string.IsNullOrWhiteSpace(transactionId)) return false;
-        lock (_gate) {
+        _gate.Wait();
+        try {
             var doc = ReadDocLocked();
             if (FindRecord(doc, transactionId) is not { } rec) return false;
             rec.Phase = "RecoveryRequired";
             rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
             WriteDocLocked(doc);
             return true;
+        } finally {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> MarkRecoveryRequiredAsync(string transactionId, string? failureReason, CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try {
+            var doc = await ReadDocLockedAsync(ct).ConfigureAwait(false);
+            if (FindRecord(doc, transactionId) is not { } rec) return false;
+            rec.Phase = "RecoveryRequired";
+            rec.FailureReason = SanitizeReason(failureReason) ?? rec.FailureReason;
+            await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
+            return true;
+        } finally {
+            _gate.Release();
         }
     }
 
     public bool Complete(string transactionId) {
         if (string.IsNullOrWhiteSpace(transactionId)) return false;
-        lock (_gate) {
+        _gate.Wait();
+        try {
             var doc = ReadDocLocked();
             if (doc.Records.RemoveAll(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) == 0)
                 return false;
             WriteDocLocked(doc);
             return true;
+        } finally {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> CompleteAsync(string transactionId, CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return false;
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try {
+            var doc = await ReadDocLockedAsync(ct).ConfigureAwait(false);
+            if (doc.Records.RemoveAll(r => string.Equals(r.TransactionId, transactionId, StringComparison.Ordinal)) == 0)
+                return false;
+            await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
+            return true;
+        } finally {
+            _gate.Release();
         }
     }
 
@@ -589,17 +832,15 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             notFoundOrChanged = true;
             return false;
         }
-        lock (_gate) {
+        _gate.Wait();
+        try {
             if (!TryReadDocStrictLocked(out var doc, out ioError)) return false;
             var rec = FindRecord(doc, transactionId);
-            if (rec == null
-                || !string.Equals(rec.Phase, expectedPhase, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(rec.TargetValue ?? "", expectedTargetValue ?? "", StringComparison.Ordinal)
-                || !string.Equals(rec.TargetRevision ?? "", expectedTargetRevision ?? "", StringComparison.Ordinal)) {
+            if (!MatchesExpected(rec, expectedPhase, expectedTargetValue, expectedTargetRevision)) {
                 notFoundOrChanged = true;
                 return false;
             }
-            doc.Records.Remove(rec);
+            doc.Records.Remove(rec!);
             try {
                 WriteDocLocked(doc);
                 return true;
@@ -607,32 +848,70 @@ public sealed partial class TransactionJournal(string rootDirectory) {
                 ioError = SanitizeReason(ex.Message) ?? "Failed to write transaction journal.";
                 return false;
             }
+        } finally {
+            _gate.Release();
+        }
+    }
+
+    public async Task<(bool Completed, bool NotFoundOrChanged, string? IoError)> TryCompleteVerifiedAsync(
+        string transactionId, string expectedPhase, string? expectedTargetValue, string? expectedTargetRevision,
+        CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(transactionId)) return (false, true, null);
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try {
+            var (ok, doc, readError) = await TryReadDocStrictLockedAsync(ct).ConfigureAwait(false);
+            if (!ok) return (false, false, readError);
+            var rec = FindRecord(doc, transactionId);
+            if (!MatchesExpected(rec, expectedPhase, expectedTargetValue, expectedTargetRevision))
+                return (false, true, null);
+            doc.Records.Remove(rec!);
+            try {
+                await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
+                return (true, false, null);
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                throw;
+            } catch (Exception ex) {
+                return (false, false, SanitizeReason(ex.Message) ?? "Failed to write transaction journal.");
+            }
+        } finally {
+            _gate.Release();
         }
     }
 
     public List<PendingTransactionRecord> ListPending() {
-        lock (_gate) return [.. ReadDocLocked().Records.Select(static r => r.Clone())];
+        _gate.Wait();
+        try {
+            return [.. ReadDocLocked().Records.Select(static r => r.Clone())];
+        } finally {
+            _gate.Release();
+        }
     }
 
     public bool TryListPending(out List<PendingTransactionRecord> records, out string? error) {
-        lock (_gate) {
+        _gate.Wait();
+        try {
             if (!TryReadDocStrictLocked(out var doc, out error)) {
                 records = [];
                 return false;
             }
             records = [.. doc.Records.Select(static r => r.Clone())];
             return true;
+        } finally {
+            _gate.Release();
         }
     }
 
     public bool TryIncrementRetry(string transactionId, int maxRetries = 2) {
         if (string.IsNullOrWhiteSpace(transactionId) || maxRetries <= 0) return false;
-        lock (_gate) {
+        _gate.Wait();
+        try {
             var doc = ReadDocLocked();
             if (FindRecord(doc, transactionId) is not { } rec || rec.RetryCount >= maxRetries) return false;
             rec.RetryCount++;
             WriteDocLocked(doc);
             return true;
+        } finally {
+            _gate.Release();
         }
     }
 
@@ -661,44 +940,115 @@ public sealed partial class TransactionJournal(string rootDirectory) {
 
     private bool TryReadDocStrictLocked(out PendingTransactionJournal doc, out string? error) {
         if (SimulatedReadFaultForTest is { } rf) {
+            InvalidateCacheLocked();
             var ex = rf();
             doc = new() { Version = CurrentVersion };
             error = SanitizeReason(ex?.Message) ?? "Simulated transaction journal read fault.";
             return false;
         }
-        if (!File.Exists(JournalPath)) {
+        if (TryGetCachedDocLocked(out doc, out var exists, out var ticks, out var length)) {
+            error = null;
+            return true;
+        }
+        if (!exists) {
             doc = new() { Version = CurrentVersion };
+            StoreCacheLocked(doc, false, 0L, 0L);
             error = null;
             return true;
         }
         try {
+            Interlocked.Increment(ref _diskReadCount);
             using var fs = new FileStream(JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var parsed = JsonSerializer.Deserialize(fs, J.Default.PendingTransactionJournal);
             if (parsed == null) {
+                InvalidateCacheLocked();
                 doc = new() { Version = CurrentVersion };
                 error = "Transaction journal document was empty or null.";
                 return false;
             }
-            parsed.Version = CurrentVersion;
-            parsed.Records = [.. (parsed.Records ?? []).Where(static r => r != null && !string.IsNullOrWhiteSpace(r.TransactionId))];
-            foreach (var r in parsed.Records) r.ProtectedFiles ??= [];
-            doc = parsed;
+            doc = NormalizeParsed(parsed);
+            StoreCacheLocked(doc, true, ticks, length);
             error = null;
             return true;
         } catch (Exception ex) {
+            InvalidateCacheLocked();
             doc = new() { Version = CurrentVersion };
             error = SanitizeReason(ex.Message) ?? "Failed to read transaction journal.";
             return false;
         }
     }
 
+    private async Task<(bool Ok, PendingTransactionJournal Doc, string? Error)> TryReadDocStrictLockedAsync(CancellationToken ct) {
+        if (SimulatedReadFaultForTest is { } rf) {
+            InvalidateCacheLocked();
+            var ex = rf();
+            return (false, new() { Version = CurrentVersion }, SanitizeReason(ex?.Message) ?? "Simulated transaction journal read fault.");
+        }
+        if (TryGetCachedDocLocked(out var cached, out var exists, out var ticks, out var length))
+            return (true, cached, null);
+        if (!exists) {
+            PendingTransactionJournal empty = new() { Version = CurrentVersion };
+            StoreCacheLocked(empty, false, 0L, 0L);
+            return (true, empty, null);
+        }
+        try {
+            Interlocked.Increment(ref _diskReadCount);
+            await using var fs = new FileStream(
+                JournalPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.Asynchronous);
+            var parsed = await JsonSerializer.DeserializeAsync(fs, J.Default.PendingTransactionJournal, ct).ConfigureAwait(false);
+            if (parsed == null) {
+                InvalidateCacheLocked();
+                return (false, new() { Version = CurrentVersion }, "Transaction journal document was empty or null.");
+            }
+            var doc = NormalizeParsed(parsed);
+            StoreCacheLocked(doc, true, ticks, length);
+            return (true, doc, null);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            throw;
+        } catch (Exception ex) {
+            InvalidateCacheLocked();
+            return (false, new() { Version = CurrentVersion }, SanitizeReason(ex.Message) ?? "Failed to read transaction journal.");
+        }
+    }
+
     private PendingTransactionJournal ReadDocLocked() =>
         TryReadDocStrictLocked(out var doc, out _) ? doc : new() { Version = CurrentVersion };
 
+    private async Task<PendingTransactionJournal> ReadDocLockedAsync(CancellationToken ct) {
+        var (ok, doc, _) = await TryReadDocStrictLockedAsync(ct).ConfigureAwait(false);
+        return ok ? doc : new() { Version = CurrentVersion };
+    }
+
     private void WriteDocLocked(PendingTransactionJournal doc) {
-        if (SimulatedWriteFaultForTest is { } wf) throw wf();
+        if (SimulatedWriteFaultForTest is { } wf) {
+            InvalidateCacheLocked();
+            throw wf();
+        }
         doc.Version = CurrentVersion;
-        FileUtils.WriteTextAtomic(JournalPath, JsonSerializer.Serialize(doc, J.Default.PendingTransactionJournal));
+        try {
+            FileUtils.WriteTextAtomic(JournalPath, JsonSerializer.Serialize(doc, J.Default.PendingTransactionJournal), flushToDisk: true);
+            UpdateCacheAfterWriteLocked(doc);
+        } catch {
+            InvalidateCacheLocked();
+            throw;
+        }
+    }
+
+    private async Task WriteDocLockedAsync(PendingTransactionJournal doc, CancellationToken ct) {
+        if (SimulatedWriteFaultForTest is { } wf) {
+            InvalidateCacheLocked();
+            throw wf();
+        }
+        doc.Version = CurrentVersion;
+        try {
+            await FileUtils.WriteTextAtomicAsync(
+                JournalPath, JsonSerializer.Serialize(doc, J.Default.PendingTransactionJournal),
+                flushToDisk: true, ct).ConfigureAwait(false);
+            UpdateCacheAfterWriteLocked(doc);
+        } catch {
+            InvalidateCacheLocked();
+            throw;
+        }
     }
 
     private static bool ContainsSensitiveOrMultiline(string s) =>
@@ -771,9 +1121,10 @@ public sealed class ProfileHistoryStore {
     public const long MaxSingleFileBytes = 40L * 1024 * 1024;
     private const string EntryExtension = ".json.gz";
 
-    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _index = new(SC.OrdinalIgnoreCase);
     private readonly TimeProvider _timeProvider;
+    internal Action<string>? DuringCompressForTest { get; set; }
     public string DirectoryPath { get; }
 
     public ProfileHistoryStore(string rootDirectory) : this(rootDirectory, null) { }
@@ -785,7 +1136,12 @@ public sealed class ProfileHistoryStore {
     }
 
     internal void RunUnderGateForTest(Action action) {
-        lock (_gate) action();
+        _gate.Wait();
+        try {
+            action();
+        } finally {
+            _gate.Release();
+        }
     }
 
     private static string EntryKey(string id) {
@@ -851,42 +1207,117 @@ public sealed class ProfileHistoryStore {
     public void Remove(string? profileId) {
         if (string.IsNullOrWhiteSpace(profileId)) return;
         var key = EntryKey(profileId);
-        lock (_gate) {
+        _gate.Wait();
+        try {
             FileUtils.TryDelete(EntryPathFromKey(key));
             _index.TryRemove(key, out _);
+        } finally {
+            _gate.Release();
         }
     }
 
     public void Prune() {
-        lock (_gate) PruneLocked();
+        _gate.Wait();
+        try {
+            PruneLocked();
+        } finally {
+            _gate.Release();
+        }
+    }
+
+    private bool WriteCompressedTemp(string tempPath, HydratedSubscription previousProfile, DateTimeOffset now) {
+        var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
+            Version = HistoryVersion,
+            SavedAt = now.ToUnixTimeMilliseconds(),
+            Profile = previousProfile,
+        }, J.Compact.ProfileHistoryEnvelope);
+        if (json.Length > MaxUncompressedBytes) return false;
+        DuringCompressForTest?.Invoke(previousProfile.Id);
+        Directory.CreateDirectory(DirectoryPath);
+        long compressedLen;
+        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536)) {
+            using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true)) gz.Write(json);
+            fs.Flush(false);
+            compressedLen = fs.Length;
+        }
+        return compressedLen <= MaxSingleFileBytes;
+    }
+
+    private async Task<bool> WriteCompressedTempAsync(
+        string tempPath, HydratedSubscription previousProfile, DateTimeOffset now, CancellationToken ct) {
+        ct.ThrowIfCancellationRequested();
+        var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
+            Version = HistoryVersion,
+            SavedAt = now.ToUnixTimeMilliseconds(),
+            Profile = previousProfile,
+        }, J.Compact.ProfileHistoryEnvelope);
+        if (json.Length > MaxUncompressedBytes) return false;
+        DuringCompressForTest?.Invoke(previousProfile.Id);
+        Directory.CreateDirectory(DirectoryPath);
+        long compressedLen;
+        await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous)) {
+            await using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true)) {
+                await gz.WriteAsync(json, ct).ConfigureAwait(false);
+                await gz.FlushAsync(ct).ConfigureAwait(false);
+            }
+            await fs.FlushAsync(ct).ConfigureAwait(false);
+            compressedLen = fs.Length;
+        }
+        return compressedLen <= MaxSingleFileBytes;
     }
 
     public void Save(HydratedSubscription previousProfile) {
         if (string.IsNullOrWhiteSpace(previousProfile.Id)) return;
-        lock (_gate) {
-            var now = _timeProvider.GetUtcNow();
-            var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
-                Version = HistoryVersion,
-                SavedAt = now.ToUnixTimeMilliseconds(),
-                Profile = previousProfile,
-            }, J.Compact.ProfileHistoryEnvelope);
-            if (json.Length > MaxUncompressedBytes) return;
-            using var ms = new MemoryStream();
-            using (var gz = new GZipStream(ms, CompressionLevel.Fastest, true)) gz.Write(json);
-            if (ms.Length > MaxSingleFileBytes) return;
-            var key = EntryKey(previousProfile.Id);
-            var path = EntryPathFromKey(key);
-            FileUtils.WriteBytesAtomic(path, ms.GetBuffer().AsSpan(0, (int)ms.Length));
-            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
-            _index[key] = now;
-            PruneLocked();
+        var now = _timeProvider.GetUtcNow();
+        var key = EntryKey(previousProfile.Id);
+        var path = EntryPathFromKey(key);
+        var temp = FileUtils.UniqueSibling(path);
+        try {
+            if (!WriteCompressedTemp(temp, previousProfile, now)) return;
+            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
+            _gate.Wait();
+            try {
+                FileUtils.ReplaceFile(temp, path);
+                if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
+                _index[key] = now;
+                PruneLocked();
+            } finally {
+                _gate.Release();
+            }
+        } finally {
+            FileUtils.TryDelete(temp);
+        }
+    }
+
+    public async Task SaveAsync(HydratedSubscription previousProfile, CancellationToken ct = default) {
+        if (string.IsNullOrWhiteSpace(previousProfile.Id)) return;
+        ct.ThrowIfCancellationRequested();
+        var now = _timeProvider.GetUtcNow();
+        var key = EntryKey(previousProfile.Id);
+        var path = EntryPathFromKey(key);
+        var temp = FileUtils.UniqueSibling(path);
+        try {
+            if (!await WriteCompressedTempAsync(temp, previousProfile, now, ct).ConfigureAwait(false)) return;
+            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try {
+                await FileUtils.ReplaceFileAsync(temp, path, ct).ConfigureAwait(false);
+                if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
+                _index[key] = now;
+                PruneLocked();
+            } finally {
+                _gate.Release();
+            }
+        } finally {
+            FileUtils.TryDelete(temp);
         }
     }
 
     public HydratedSubscription? Load(string? profileId) {
         if (string.IsNullOrWhiteSpace(profileId)) return null;
         var key = EntryKey(profileId);
-        lock (_gate) {
+        _gate.Wait();
+        try {
             var path = EntryPathFromKey(key);
             if (!IsValidFile(path, out var lastWriteUtc)) {
                 _index.TryRemove(key, out _);
@@ -922,6 +1353,8 @@ public sealed class ProfileHistoryStore {
                 _index.TryRemove(key, out _);
                 return null;
             }
+        } finally {
+            _gate.Release();
         }
     }
 

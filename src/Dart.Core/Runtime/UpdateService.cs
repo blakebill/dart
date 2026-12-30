@@ -35,7 +35,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     private sealed record StagedAssetUpdateSpec<T>(
         string OperationType, string ResourceId, string[] ProtectedFiles,
         Func<(string? PrevValue, string? PrevRevision)> CapturePrevious,
-        Func<Func<Task>, Func<Task>, Action<string?, string?>, Func<CancellationToken>, Task<T>> StageAndCommitAsync,
+        Func<Func<Task>, Func<Task>, Func<string?, string?, Task>, Func<CancellationToken>, Task<T>> StageAndCommitAsync,
         Func<bool> RestorePrevious, Func<bool> IsCurrentAssetValid, Action CleanupPrevious,
         Func<T, string> FormatSupersededReason, Func<T, string?> FormatSuccessLogDetail,
         Action<T, bool>? OnSucceededAfterComplete, string BackupMissingError, string RollbackRestoredLog,
@@ -250,8 +250,8 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             if (jRec == null) {
                 var (prevVal, prevRev) = spec.CapturePrevious();
                 hadPrevious = HasText(prevRev);
-                jRec = host.Transactions.Begin(spec.OperationType, spec.ResourceId, prevVal, "updating", "ApplyingExternal",
-                    spec.ProtectedFiles, previousRevision: prevRev);
+                jRec = await CA(host.Transactions.BeginAsync(spec.OperationType, spec.ResourceId, prevVal, "updating", "ApplyingExternal",
+                    spec.ProtectedFiles, previousRevision: prevRev, ct: guard.Token));
                 txScope = host.Recovery.TrackInFlight(jRec.TransactionId);
             }
         }
@@ -262,18 +262,18 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             await CA(host.Runtime.StopUnlockedAsync(false));
             stopped = true;
         }
-        void MarkCommitted(string? targetVal, string? targetRev) {
+        async Task MarkCommittedAsync(string? targetVal, string? targetRev) {
             if (jRec != null && (HasText(targetVal) || HasText(targetRev)))
-                Try(() => host.Transactions.UpdatePhase(jRec.TransactionId, "CommittedIndex",
-                    targetValue: targetVal, targetRevision: targetRev));
+                await CA(TryAsync(() => host.Transactions.UpdatePhaseAsync(jRec.TransactionId, "CommittedIndex",
+                    targetValue: targetVal, targetRevision: targetRev)));
         }
 
         try {
-            var result = await CA(spec.StageAndCommitAsync(AcquireAsync, StopForCommitAsync, MarkCommitted, OpCt));
+            var result = await CA(spec.StageAndCommitAsync(AcquireAsync, StopForCommitAsync, MarkCommittedAsync, OpCt));
             committed = true;
             if (stopped && !host.Runtime.ShuttingDown) await CA(host.StartCoreUnlockedAsync(OpCt(), wasSys));
             spec.CleanupPrevious();
-            if (jRec != null) Try(() => host.Transactions.Complete(jRec.TransactionId));
+            if (jRec != null) await CA(TryAsync(() => host.Transactions.CompleteAsync(jRec.TransactionId)));
             txScope?.Dispose();
             txScope = null;
             if (jRec != null) host.Recovery.CompleteSupersededForExplicitOperation(
@@ -290,7 +290,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 && !ct.IsCancellationRequested
                 && !host.Runtime.ShuttingDown;
             if (stopped && !host.Runtime.ShuttingDown && !superseded) {
-                if (jRec != null) Try(() => host.Transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+                if (jRec != null) await CA(TryAsync(() => host.Transactions.UpdatePhaseAsync(jRec.TransactionId, "RollingBack")));
                 var restored = Try(spec.RestorePrevious, false);
                 Exception? recEx = null;
                 if (restored || (!committed && spec.IsCurrentAssetValid())) {
@@ -298,7 +298,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                     try { await CA(host.StartCoreUnlockedAsync(recCts.Token, wasSys)); } catch (Exception ex) { recEx = ex; }
                 } else recEx = new InvalidOperationException(spec.BackupMissingError);
                 if (recEx != null) {
-                    if (jRec != null) Try(() => host.Transactions.MarkRecoveryRequired(jRec.TransactionId, recEx.Message));
+                    if (jRec != null) await CA(TryAsync(() => host.Transactions.MarkRecoveryRequiredAsync(jRec.TransactionId, recEx.Message)));
                     host.Runtime.RuntimeState = CoreRuntimeState.Faulted;
                     var errMsg = host.Host.IsEnglish
                         ? spec.FormatRecoveryErrorEn(recEx.Message) : spec.FormatRecoveryErrorZh(recEx.Message);
@@ -314,7 +314,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 }
                 host.ApplyTracker.MarkRolledBack(null);
                 host.Host.Log(spec.RollbackRestoredLog);
-                if (jRec != null) Try(() => host.Transactions.Complete(jRec.TransactionId));
+                if (jRec != null) await CA(TryAsync(() => host.Transactions.CompleteAsync(jRec.TransactionId)));
                 txScope?.Dispose();
                 txScope = null;
                 host.Host.RefreshRecoverySummary();
@@ -326,8 +326,8 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             }
             if (jRec != null) {
                 if (hadPrevious && !spec.IsCurrentAssetValid() && !(Try(spec.RestorePrevious, false) && spec.IsCurrentAssetValid()))
-                    Try(() => host.Transactions.MarkRecoveryRequired(jRec.TransactionId, primaryEx.Message));
-                else Try(() => host.Transactions.Complete(jRec.TransactionId));
+                    await CA(TryAsync(() => host.Transactions.MarkRecoveryRequiredAsync(jRec.TransactionId, primaryEx.Message)));
+                else await CA(TryAsync(() => host.Transactions.CompleteAsync(jRec.TransactionId)));
             }
             txScope?.Dispose();
             txScope = null;
@@ -369,7 +369,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                     ? Try(() => Fu.Sha256File(staged))
                     : Fu.IsValidFletchGeoFile(coreManager.FletchGeoDataPath)
                         ? Try(() => Fu.Sha256File(coreManager.FletchGeoDataPath)) : null;
-                if (HasText(newGeoSha)) markCommitted(newGeoSha, newGeoSha);
+                if (HasText(newGeoSha)) await CA(markCommitted(newGeoSha, newGeoSha));
                 void CommitStaged() {
                     if (!File.Exists(staged)) return;
                     BackupCurrentGeoDataForRollback();
@@ -434,7 +434,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
                 var newBin = coreManager.ResolveBinaryPath(true);
                 var newSha = newBin != null && Fu.IsValidPeExecutable(newBin, 512 * 1024)
                     ? Try(() => Fu.Sha256File(newBin)) : null;
-                markCommitted(ver, newSha ?? ver);
+                await CA(markCommitted(ver, newSha ?? ver));
                 var opCt = getOpToken();
                 await CA(coreManager.GetCoreVersionAsync(opCt));
                 opCt.ThrowIfCancellationRequested();

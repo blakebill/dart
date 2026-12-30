@@ -2664,4 +2664,281 @@ public sealed class HotPathBenchmarkTests : IDisposable
 
         _output.WriteLine(md.ToString());
     }
+
+    [Fact]
+    public async Task AsyncAtomicIo_NarrowHistoryLocks_AndCachedJournal_Benchmarks()
+    {
+        const int warmup = 2;
+        const int runs = 10;
+        var md = new StringBuilder();
+        md.AppendLine("| Scenario | Path | P50 (ms) | P95 (ms) | Extra Metric |");
+        md.AppendLine("|---|---|---:|---:|---|");
+
+        // 1. WriteTextAtomicAsync on 3 MiB config.yaml with simulated move contention
+        var yamlSb = new StringBuilder(3_200_000);
+        yamlSb.Append("mixed-port: 7890\nrules:\n");
+        while (yamlSb.Length < 3 * 1024 * 1024)
+        {
+            yamlSb.Append("  - DOMAIN-SUFFIX,service-node-edge.example.net,Proxy\n");
+        }
+        var configYaml3MiB = yamlSb.ToString();
+        var ioDir = Path.Combine(_tempDir, "bench-atomic-io");
+        Directory.CreateDirectory(ioDir);
+        var syncConfigPath = Path.Combine(ioDir, "config-sync.yaml");
+        var asyncConfigPath = Path.Combine(ioDir, "config-async.yaml");
+
+        static void WriteSyncLegacyContended(string path, string content)
+        {
+            var bytes = new UTF8Encoding(false).GetBytes(content);
+            var temp = FileUtils.UniqueSibling(path);
+            try
+            {
+                using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096))
+                {
+                    fs.Write(bytes);
+                    fs.Flush(true);
+                }
+                var attempt = 0;
+                for (var delay = 30; ; delay *= 2)
+                {
+                    try
+                    {
+                        if (++attempt == 1)
+                        {
+                            throw new IOException("Simulated AV lock");
+                        }
+                        File.Move(temp, path, overwrite: true);
+                        return;
+                    }
+                    catch (IOException) when (attempt < 5)
+                    {
+                        Thread.Sleep(delay);
+                    }
+                }
+            }
+            finally
+            {
+                FileUtils.TryDelete(temp);
+            }
+        }
+
+        static async Task<(double TotalMs, double CallerBlockMs)> WriteAsyncContendedAsync(string path, string content)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            var writeTask = FileUtils.WriteTextAtomicAsync(path, content, flushToDisk: false);
+            await writeTask;
+            var temp = FileUtils.UniqueSibling(path);
+            File.Copy(path, temp, overwrite: true);
+            var attempt = 0;
+            var tMove = Stopwatch.GetTimestamp();
+            var moveTask = FileUtils.ReplaceFileCoreAsync(temp, path, (s, d) =>
+            {
+                if (Interlocked.Increment(ref attempt) == 1)
+                {
+                    throw new IOException("Simulated AV lock");
+                }
+                File.Move(s, d, overwrite: true);
+            });
+            var callerBlockMs = Stopwatch.GetElapsedTime(tMove).TotalMilliseconds;
+            await moveTask;
+            return (Stopwatch.GetElapsedTime(t0).TotalMilliseconds, callerBlockMs);
+        }
+
+        var syncWriteMedian = MeasureMedianMs(() => WriteSyncLegacyContended(syncConfigPath, configYaml3MiB), warmup, runs);
+        var syncWriteSamples = new double[runs];
+        for (var i = 0; i < runs; i++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            WriteSyncLegacyContended(syncConfigPath, configYaml3MiB);
+            syncWriteSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        var (syncW50, syncW95, _, _, _) = Summarize(syncWriteSamples);
+
+        var asyncWriteSamples = new double[runs];
+        var asyncCallerBlockSamples = new double[runs];
+        var asyncWriteMedian = await MeasureMedianMsAsync(async () =>
+        {
+            await FileUtils.WriteTextAtomicAsync(asyncConfigPath, configYaml3MiB, flushToDisk: false);
+        }, warmup, runs);
+        for (var i = 0; i < runs; i++)
+        {
+            var (tot, blk) = await WriteAsyncContendedAsync(asyncConfigPath, configYaml3MiB);
+            asyncWriteSamples[i] = tot;
+            asyncCallerBlockSamples[i] = blk;
+        }
+        var (asyncW50, asyncW95, _, _, _) = Summarize(asyncWriteSamples);
+        var (blk50, blk95, _, _, _) = Summarize(asyncCallerBlockSamples);
+
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 3 MiB config.yaml + move contention | Baseline (sync GetBytes + fsync + Thread.Sleep) | {0:0.00} | {1:0.00} | MeasureMedianMs={2:0.00}ms (caller blocked) |\n",
+            syncW50, syncW95, syncWriteMedian);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 3 MiB config.yaml + move contention | Async (streamed UTF-8 + flushToDisk:false + Task.Delay) | {0:0.00} | {1:0.00} | Uncontended P50={2:0.00}ms, Retry caller-block P50={3:0.00}ms / P95={4:0.00}ms |\n",
+            asyncW50, asyncW95, asyncWriteMedian, blk50, blk95);
+
+        Assert.True(blk50 < 10.0, $"Expected non-blocking retry caller handoff (<10ms), got P50={blk50:0.00}ms");
+
+        // 2. ProfileHistoryStore.SaveAsync on large profile alongside concurrent Load calls
+        var histDir = Path.Combine(_tempDir, "bench-history");
+        var history = new ProfileHistoryStore(histDir);
+        var largeNodes = new List<ProxyNode>(500);
+        for (var i = 0; i < 500; i++)
+        {
+            largeNodes.Add(new ProxyNode { Name = $"HK-Node-{i:D4}", Type = "vless", Server = $"node{i}.example.com", Port = 443, Uuid = "00000000-0000-0000-0000-000000000001" });
+        }
+        var largeRules = new List<string>(15_000);
+        for (var i = 0; i < 15_000; i++)
+        {
+            largeRules.Add($"DOMAIN-SUFFIX,svc{i}.example.net,Proxy");
+        }
+        var largeProfile = new HydratedSubscription
+        {
+            Id = "large-profile",
+            Name = "Large Profile",
+            Format = "clash",
+            Nodes = largeNodes,
+            ClashRules = largeRules,
+            Raw = configYaml3MiB[..Math.Min(configYaml3MiB.Length, 1_500_000)]
+        };
+        var smallProfile = new HydratedSubscription
+        {
+            Id = "small-profile",
+            Name = "Small Profile",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "Small-1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = "proxies:\n  - { name: Small-1, type: ss, server: 1.1.1.1, port: 8388 }\n"
+        };
+        await history.SaveAsync(smallProfile);
+
+        // Baseline: holding _gate across serialization & compression blocks concurrent Load
+        var baselineLoadWaits = new double[runs];
+        for (var i = 0; i < warmup + runs; i++)
+        {
+            var gateEntered = new ManualResetEventSlim(false);
+            var saveTask = Task.Run(() =>
+            {
+                history.RunUnderGateForTest(() =>
+                {
+                    gateEntered.Set();
+                    var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope
+                    {
+                        Version = ProfileHistoryStore.HistoryVersion,
+                        SavedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        Profile = largeProfile
+                    }, DartJsonContext.Compact.ProfileHistoryEnvelope);
+                    using var ms = new MemoryStream();
+                    using (var gz = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionLevel.Fastest, true))
+                    {
+                        gz.Write(json);
+                    }
+                });
+            });
+            gateEntered.Wait(TimeSpan.FromSeconds(5));
+            var tLoad = Stopwatch.GetTimestamp();
+            var loaded = history.Load("small-profile");
+            var waitMs = Stopwatch.GetElapsedTime(tLoad).TotalMilliseconds;
+            await saveTask;
+            Assert.NotNull(loaded);
+            if (i >= warmup)
+            {
+                baselineLoadWaits[i - warmup] = waitMs;
+            }
+        }
+        var (baseLoadP50, baseLoadP95, _, _, _) = Summarize(baselineLoadWaits);
+
+        // Post-fix: SaveAsync serializes/compresses outside _gate while concurrent Load runs
+        var asyncLoadWaits = new double[runs];
+        var saveAsyncMedian = await MeasureMedianMsAsync(async () =>
+        {
+            await history.SaveAsync(largeProfile);
+        }, warmup, runs);
+        for (var i = 0; i < runs; i++)
+        {
+            var compressStarted = new ManualResetEventSlim(false);
+            history.DuringCompressForTest = id =>
+            {
+                if (id == "large-profile")
+                {
+                    compressStarted.Set();
+                }
+            };
+            var saveTask = Task.Run(() => history.SaveAsync(largeProfile));
+            compressStarted.Wait(TimeSpan.FromSeconds(5));
+            var tLoad = Stopwatch.GetTimestamp();
+            var loaded = history.Load("small-profile");
+            asyncLoadWaits[i] = Stopwatch.GetElapsedTime(tLoad).TotalMilliseconds;
+            await saveTask;
+            Assert.NotNull(loaded);
+        }
+        history.DuringCompressForTest = null;
+        var (asyncLoadP50, asyncLoadP95, _, _, _) = Summarize(asyncLoadWaits);
+
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Large ProfileHistoryStore Save + Concurrent Load | Baseline (locked compression) | {0:0.00} | {1:0.00} | Concurrent Load lock-wait |\n",
+            baseLoadP50, baseLoadP95);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Large ProfileHistoryStore Save + Concurrent Load | Post-fix (narrow lock + SaveAsync) | {0:0.00} | {1:0.00} | Concurrent Load lock-wait (SaveAsync P50={2:0.00}ms) |\n",
+            asyncLoadP50, asyncLoadP95, saveAsyncMedian);
+
+        Assert.True(asyncLoadP50 < baseLoadP50,
+            $"Expected concurrent Load P50 ({asyncLoadP50:0.00}ms) < baseline locked-compression P50 ({baseLoadP50:0.00}ms).");
+
+        // 3. 3-phase TransactionJournal workflow (Begin -> UpdatePhase -> Complete)
+        var uncachedDir = Path.Combine(_tempDir, "bench-journal-uncached");
+        var cachedDir = Path.Combine(_tempDir, "bench-journal-cached");
+        Directory.CreateDirectory(uncachedDir);
+        Directory.CreateDirectory(cachedDir);
+
+        var uncachedSamples = new double[runs];
+        var uncachedMedian = MeasureMedianMs(() =>
+        {
+            // Fresh instance per phase simulates pre-cache disk re-read on every transition
+            var rec = new TransactionJournal(uncachedDir).Begin("ActivateProfile", "sub-2", "sub-1", "sub-2", "ApplyingExternal",
+                protectedFiles: ["p1.json", "p2.json"], previousRevision: "h1", targetRevision: "h2");
+            new TransactionJournal(uncachedDir).UpdatePhase(rec.TransactionId, "CommittedIndex", targetRevision: "h2");
+            new TransactionJournal(uncachedDir).Complete(rec.TransactionId);
+        }, warmup, runs);
+        for (var i = 0; i < runs; i++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            var rec = new TransactionJournal(uncachedDir).Begin("ActivateProfile", "sub-2", "sub-1", "sub-2", "ApplyingExternal",
+                protectedFiles: ["p1.json", "p2.json"], previousRevision: "h1", targetRevision: "h2");
+            new TransactionJournal(uncachedDir).UpdatePhase(rec.TransactionId, "CommittedIndex", targetRevision: "h2");
+            new TransactionJournal(uncachedDir).Complete(rec.TransactionId);
+            uncachedSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        var (uncP50, uncP95, _, _, _) = Summarize(uncachedSamples);
+
+        var cachedJournal = new TransactionJournal(cachedDir);
+        var cachedSamples = new double[runs];
+        var cachedMedian = await MeasureMedianMsAsync(async () =>
+        {
+            var rec = await cachedJournal.BeginAsync("ActivateProfile", "sub-2", "sub-1", "sub-2", "ApplyingExternal",
+                protectedFiles: ["p1.json", "p2.json"], previousRevision: "h1", targetRevision: "h2");
+            await cachedJournal.UpdatePhaseAsync(rec.TransactionId, "CommittedIndex", targetRevision: "h2");
+            await cachedJournal.CompleteAsync(rec.TransactionId);
+        }, warmup, runs);
+        var readsBefore = cachedJournal.DiskReadCountForTest;
+        for (var i = 0; i < runs; i++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            var rec = await cachedJournal.BeginAsync("ActivateProfile", "sub-2", "sub-1", "sub-2", "ApplyingExternal",
+                protectedFiles: ["p1.json", "p2.json"], previousRevision: "h1", targetRevision: "h2");
+            await cachedJournal.UpdatePhaseAsync(rec.TransactionId, "CommittedIndex", targetRevision: "h2");
+            await cachedJournal.CompleteAsync(rec.TransactionId);
+            cachedSamples[i] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        var readsAfter = cachedJournal.DiskReadCountForTest;
+        var (cacP50, cacP95, _, _, _) = Summarize(cachedSamples);
+
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 3-Phase TransactionJournal Workflow | Baseline (uncached sync, 3 disk reads/tx) | {0:0.00} | {1:0.00} | MeasureMedianMs={2:0.00}ms |\n",
+            uncP50, uncP95, uncachedMedian);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 3-Phase TransactionJournal Workflow | Post-fix (cached async, 0 redundant disk reads) | {0:0.00} | {1:0.00} | MeasureMedianMsAsync={2:0.00}ms, DiskReads={3} |\n",
+            cacP50, cacP95, cachedMedian, readsAfter - readsBefore);
+
+        Assert.Equal(0, readsAfter - readsBefore);
+        _output.WriteLine(md.ToString());
+    }
 }

@@ -265,7 +265,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
                 if (_runtime.IsCoreRunning) await CA(_runtime.StopUnlockedAsync(true));
                 _applyTracker.MarkRolledBack(Msg("Change failed; core stopped because no active profile remains.",
                     "变更失败，因当前无有效配置已停止内核。"));
-                if (jTxId != null) Try(() => _transactions.Complete(jTxId));
+                if (jTxId != null) await CA(TryAsync(() => _transactions.CompleteAsync(jTxId)));
                 releaseInFlight?.Invoke();
                 RefreshRecoverySummarySnapshot();
                 RaiseStateChanged();
@@ -279,12 +279,12 @@ public sealed class ProfileActivationService : MutationServiceBase {
                 completePendingRecovery: false));
             _applyTracker.MarkRolledBack(Msg("Change failed and was rolled back to the previous configuration.",
                 "变更应用失败，已回滚至原配置。"));
-            if (jTxId != null) Try(() => _transactions.Complete(jTxId));
+            if (jTxId != null) await CA(TryAsync(() => _transactions.CompleteAsync(jTxId)));
             releaseInFlight?.Invoke();
             RefreshRecoverySummarySnapshot();
         } catch (Exception ex) { recEx = ex; }
         if (recEx != null) {
-            if (jTxId != null) Try(() => _transactions.MarkRecoveryRequired(jTxId, recEx.Message));
+            if (jTxId != null) await CA(TryAsync(() => _transactions.MarkRecoveryRequiredAsync(jTxId, recEx.Message)));
             _runtime.RuntimeState = CoreRuntimeState.Faulted;
             var errMsg = Msg(
                 $"Change failed and restoring the previous configuration also failed: {recEx.Message}",
@@ -304,8 +304,8 @@ public sealed class ProfileActivationService : MutationServiceBase {
         bool requiresActiveProfile, ManagedNodeOverride? prevPin, bool wasSys, PreparedKernelApply prep,
         string supersedeReason, Action commitStore, Action rollbackStore, CancellationToken opCt) {
         var reqSeq = _applyTracker.NextRequestSeq();
-        var jRec = _transactions.Begin("ActivateProfile", resourceId, prevId, nextId, "ApplyingExternal",
-            previousRevision: prevHash, targetRevision: targetHash, requiresActiveProfile: requiresActiveProfile);
+        var jRec = await CA(_transactions.BeginAsync("ActivateProfile", resourceId, prevId, nextId, "ApplyingExternal",
+            previousRevision: prevHash, targetRevision: targetHash, requiresActiveProfile: requiresActiveProfile, ct: opCt));
         using var txScope = _recovery.TrackInFlight(jRec.TransactionId);
         var storeCommitted = false;
         try {
@@ -315,7 +315,7 @@ public sealed class ProfileActivationService : MutationServiceBase {
             opCt.ThrowIfCancellationRequested();
             commitStore();
             storeCommitted = true;
-            Try(() => _transactions.Complete(jRec.TransactionId));
+            await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId)));
             txScope.Dispose();
             _recovery.CompleteSupersededForExplicitOperation("ActivateProfile", resourceId, jRec.TransactionId,
                 supersedeReason, Log);
@@ -323,8 +323,8 @@ public sealed class ProfileActivationService : MutationServiceBase {
             RaiseStateChanged();
             EndTxLog(txId, "ActivateProfile", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
         } catch (Exception primaryEx) {
-            if (_runtime.ShuttingDown) { Try(() => _transactions.Complete(jRec.TransactionId)); throw; }
-            Try(() => _transactions.UpdatePhase(jRec.TransactionId, "RollingBack"));
+            if (_runtime.ShuttingDown) { await CA(TryAsync(() => _transactions.CompleteAsync(jRec.TransactionId))); throw; }
+            await CA(TryAsync(() => _transactions.UpdatePhaseAsync(jRec.TransactionId, "RollingBack")));
             if (storeCommitted) Try(rollbackStore);
             var curA = prevId != null ? _store.GetSubscription(prevId) : null;
             try {

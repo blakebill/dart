@@ -308,7 +308,7 @@ public sealed partial class CoreManager : IDisposable {
             if (Win32Native.AreLoopbackTcpPortsListening(p, 0) && await CA(IsPortOpenAsync(p)))
                 throw new InvalidOperationException(isEn ? $"{en} {p} is already in use by another process."
                     : $"{zh} {p} 已被其他程序占用。");
-        Fu.WriteTextAtomic(ConfigYamlPath, yamlContent);
+        await CA(Fu.WriteTextAtomicAsync(ConfigYamlPath, yamlContent, flushToDisk: false, ct));
         string? fatalErr = null, lastDiag = null; int tunLogReady = 0, tunRetrying = 0, startState = 0, earlyCode = 0;
         string EarlyErr() => Volatile.Read(ref fatalErr) ?? $"Core exited early (code {Volatile.Read(ref earlyCode)}).";
         bool TryEarly(int c) {

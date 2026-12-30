@@ -2650,6 +2650,103 @@ public sealed class ModernizationAndCoordinatorTests
         }
     }
 
+    [Fact]
+    public async Task TransactionJournal_AsyncWorkflowAndValidatedCache_AvoidsRedundantReads_ReloadsOnExternalEdit_AndInvalidatesOnFaults()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-journal-cache-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var journal = new TransactionJournal(tempDir);
+
+            // 1. Sequential 3-phase async workflow starting from empty performs zero disk reads
+            var rec = await journal.BeginAsync(
+                "ActivateProfile", "sub-2", "sub-1", "sub-2", "ApplyingExternal",
+                protectedFiles: ["payload-1.json"], previousRevision: "rev-1", targetRevision: "rev-2");
+            Assert.Equal(0, journal.DiskReadCountForTest);
+
+            Assert.True(await journal.UpdatePhaseAsync(rec.TransactionId, "CommittedIndex", targetRevision: "rev-2b"));
+            Assert.Equal(0, journal.DiskReadCountForTest);
+
+            Assert.True(await journal.CompleteAsync(rec.TransactionId));
+            Assert.Equal(0, journal.DiskReadCountForTest);
+            Assert.Empty(journal.ListPending());
+            Assert.Equal(0, journal.DiskReadCountForTest);
+
+            // 2. Warm reload from existing file reads disk once, then sequential transitions hit cache
+            var rec2 = await journal.BeginAsync("RestoreBackup", "sub-3", "sub-2", "sub-3", "ApplyingExternal",
+                previousRevision: "m1", targetRevision: "m2");
+            var readerJournal = new TransactionJournal(tempDir);
+            Assert.Single(readerJournal.ListPending());
+            Assert.Equal(1, readerJournal.DiskReadCountForTest);
+
+            Assert.True(await readerJournal.UpdatePhaseAsync(rec2.TransactionId, "RollingBack"));
+            Assert.Equal(1, readerJournal.DiskReadCountForTest);
+            Assert.True(await readerJournal.MarkRecoveryRequiredAsync(rec2.TransactionId, "restart failed token=secret123"));
+            Assert.Equal(1, readerJournal.DiskReadCountForTest);
+
+            var (casOk1, casChanged1, casErr1) = await readerJournal.TryCompleteVerifiedAsync(
+                rec2.TransactionId, "ApplyingExternal", "sub-3", "m2");
+            Assert.False(casOk1);
+            Assert.True(casChanged1);
+            Assert.Null(casErr1);
+            Assert.Equal(1, readerJournal.DiskReadCountForTest);
+
+            // 3. External modification by another TransactionJournal instance triggers automatic reload
+            var externalJournal = new TransactionJournal(tempDir);
+            var externalRec = await externalJournal.BeginAsync("UpdateGeoData", "fletch.fgd", "sha-old", "sha-new", "ApplyingExternal");
+            var afterExternal = readerJournal.ListPending();
+            Assert.Equal(2, afterExternal.Count);
+            Assert.Contains(afterExternal, r => r.TransactionId == externalRec.TransactionId);
+            Assert.Equal(2, readerJournal.DiskReadCountForTest);
+
+            // 4. SimulatedReadFaultForTest invalidates cache and fails closed; clearing reloads cleanly from disk
+            readerJournal.SimulatedReadFaultForTest = () => new IOException("Read lock token=secret456");
+            Assert.False(readerJournal.TryListPending(out var faulted, out var readErr));
+            Assert.Empty(faulted);
+            Assert.NotNull(readErr);
+            Assert.DoesNotContain("secret456", readErr);
+
+            var (casFaultOk, casFaultChanged, casFaultErr) = await readerJournal.TryCompleteVerifiedAsync(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            Assert.False(casFaultOk);
+            Assert.False(casFaultChanged);
+            Assert.NotNull(casFaultErr);
+
+            readerJournal.SimulatedReadFaultForTest = null;
+            Assert.Equal(2, readerJournal.ListPending().Count);
+            Assert.Equal(3, readerJournal.DiskReadCountForTest);
+
+            // 5. SimulatedWriteFaultForTest invalidates cache and preserves record on disk
+            readerJournal.SimulatedWriteFaultForTest = () => new IOException("Disk full");
+            var (writeFaultOk, writeFaultChanged, writeFaultErr) = await readerJournal.TryCompleteVerifiedAsync(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            Assert.False(writeFaultOk);
+            Assert.False(writeFaultChanged);
+            Assert.Contains("Disk full", writeFaultErr ?? "");
+            readerJournal.SimulatedWriteFaultForTest = null;
+
+            Assert.Equal(2, readerJournal.ListPending().Count);
+            Assert.Equal(4, readerJournal.DiskReadCountForTest);
+
+            // 6. Exact CAS match via TryCompleteVerifiedAsync completes cleanly from cache
+            var (casOk2, casChanged2, casErr2) = await readerJournal.TryCompleteVerifiedAsync(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            Assert.True(casOk2);
+            Assert.False(casChanged2);
+            Assert.Null(casErr2);
+            Assert.Equal(4, readerJournal.DiskReadCountForTest);
+
+            Assert.True(await readerJournal.CompleteAsync(externalRec.TransactionId));
+            Assert.Empty(readerJournal.ListPending());
+            Assert.Equal(4, readerJournal.DiskReadCountForTest);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
     private static HydratedSubscription CreateSimpleRuntimeSub(string id = "sub-rt", string nodeName = "HK-01") => new()
     {
         Id = id,

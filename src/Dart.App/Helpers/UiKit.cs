@@ -1021,19 +1021,52 @@ internal sealed partial class PooledElementFactory(Func<UIElement> create, Actio
 }
 
 public sealed partial class SettingsExpanderCard : Grid {
+    private readonly Grid _header;
+    private readonly Button? _headerToggleBtn, _chevronBtn;
     private readonly FontIcon? _chevronIcon;
     private readonly StackPanel? _bodyHost, _lazyBodyStack;
     private readonly Action<bool>? _onExpandedChanged;
     private Action<StackPanel>? _populateOnExpand;
-    private bool _isExpanded;
+    private bool _isExpanded, _canExpand;
     private void PopulateLazyIfNeeded() {
         if (_populateOnExpand is not { } pop || _lazyBodyStack == null) return;
         _populateOnExpand = null; pop(_lazyBodyStack);
     }
+    private void ApplyHeaderInteractivity() {
+        if (_headerToggleBtn != null) {
+            _headerToggleBtn.IsHitTestVisible = _canExpand;
+            _headerToggleBtn.IsTabStop = _canExpand;
+            AP.SetAccessibilityView(_headerToggleBtn, _canExpand ? AccessibilityView.Control : AccessibilityView.Raw);
+        }
+        if (_chevronBtn == null) return;
+        if (_canExpand) {
+            if (_header.ColumnDefinitions.Count < 3) _header.ColumnDefinitions.Add(new() { Width = new(30) });
+            Grid.SetColumn(_chevronBtn, 2);
+            if (!_header.Children.Contains(_chevronBtn)) _header.Children.Add(_chevronBtn);
+            UiKit.SetVis(_chevronBtn, true);
+        } else {
+            UiKit.SetVis(_chevronBtn, false);
+            _header.Children.Remove(_chevronBtn);
+            if (_header.ColumnDefinitions.Count > 2) _header.ColumnDefinitions.RemoveAt(2);
+        }
+    }
+    public bool CanExpand {
+        get => _canExpand;
+        set {
+            if (_bodyHost == null || _canExpand == value) return;
+            _canExpand = value;
+            if (!value && _isExpanded) {
+                _isExpanded = false;
+                UiKit.SetVis(_bodyHost, false);
+                if (_chevronIcon != null) _chevronIcon.Glyph = "\uE70D";
+            }
+            ApplyHeaderInteractivity();
+        }
+    }
     public bool IsExpanded {
         get => _isExpanded;
         set {
-            if (_bodyHost == null || _isExpanded == value) return;
+            if (_bodyHost == null || (!_canExpand && value) || _isExpanded == value) return;
             _isExpanded = value; if (value) PopulateLazyIfNeeded();
             UiKit.SetVis(_bodyHost, value);
             if (_chevronIcon != null) _chevronIcon.Glyph = value ? "\uE70E" : "\uE70D";
@@ -1046,23 +1079,28 @@ public sealed partial class SettingsExpanderCard : Grid {
         Action<bool>? onExpandedChanged = null, bool policyStyle = false) {
         (Background, BorderBrush, BorderThickness, CornerRadius, HorizontalAlignment) =
             (UiKit.Pal[1], UiKit.Pal[3], new(1), new(8), HAlign.Stretch);
-        (_isExpanded, _populateOnExpand, _onExpandedChanged) = (canExpand && isExpanded, populateOnExpand, onExpandedChanged);
-        Button? chevron = null;
-        if (canExpand) {
-            chevron = UiKit.MakeIconButton(_isExpanded ? "\uE70E" : "\uE70D", out _chevronIcon, 12, 30, true);
-            _chevronIcon.Foreground = UiKit.Pal[7]; chevron.Click += (_, _) => IsExpanded = !IsExpanded;
+        var supportsExpand = canExpand || populateOnExpand != null || bodyContent != null;
+        (_canExpand, _isExpanded, _populateOnExpand, _onExpandedChanged) =
+            (supportsExpand && canExpand, supportsExpand && canExpand && isExpanded, populateOnExpand, onExpandedChanged);
+        if (supportsExpand) {
+            _chevronBtn = UiKit.MakeIconButton(_isExpanded ? "\uE70E" : "\uE70D", out _chevronIcon, 12, 30, true);
+            _chevronIcon.Foreground = UiKit.Pal[7];
+            _chevronBtn.Click += (_, _) => { if (_canExpand) IsExpanded = !IsExpanded; };
         }
-        var header = UiKit.BuildSettingsHeader(glyph, title, desc, right, out titleBlock, out descBlock,
-            policyStyle, canExpand ? () => IsExpanded = !IsExpanded : null, chevron);
-        if (chevron != null) AP.SetLabeledBy(chevron, titleBlock);
-        (header.MinHeight, header.Padding) = (headerPadding.HasValue ? 36 : 56, headerPadding ?? new(16, 10, 12, 10));
-        if (!canExpand) { Children.Add(header); return; }
+        Action? onToggle = supportsExpand ? () => { if (_canExpand) IsExpanded = !IsExpanded; } : null;
+        _header = UiKit.BuildSettingsHeader(glyph, title, desc, right, out titleBlock, out descBlock,
+            policyStyle, onToggle, _canExpand ? _chevronBtn : null);
+        _headerToggleBtn = supportsExpand ? _header.Children[0] as Button : null;
+        if (_chevronBtn != null) AP.SetLabeledBy(_chevronBtn, titleBlock);
+        ApplyHeaderInteractivity();
+        (_header.MinHeight, _header.Padding) = (headerPadding.HasValue ? 36 : 56, headerPadding ?? new(16, 10, 12, 10));
+        if (!supportsExpand) { Children.Add(_header); return; }
         UIElement body = populateOnExpand != null ? (_lazyBodyStack = new() { Spacing = 10 }) : (bodyContent ?? new Grid());
         if (_isExpanded) PopulateLazyIfNeeded();
         _bodyHost = new() {
             Visibility = _isExpanded ? Visible : Collapsed,
             Children = { new Border { Height = 1, Background = UiKit.Pal[5] }, new Border { Padding = new(16, 10, 16, 12), Child = body } }
         };
-        Children.Add(UiKit.VStack(0, header, _bodyHost));
+        Children.Add(UiKit.VStack(0, _header, _bodyHost));
     }
 }

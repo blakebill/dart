@@ -65,13 +65,13 @@ public sealed partial class NodesView : ShellPageBase {
     private readonly Grid _strategyGrid = new() { ColumnSpacing = 8, RowSpacing = 8 };
     private readonly SelectorBar _regionSelectorBar = new();
     private readonly Border _emptyStateHost = new() { Visibility = Collapsed };
-    private readonly List<(Action<string> Sync, Action<bool> Compact)> _groupCardSlots = [];
+    private readonly List<(Action<PolicyGroupViewItem> Sync, Action<bool> Compact)> _groupCardSlots = [];
     private readonly HashSet<string> _expandedPolicyGroups = new(StringComparer.Ordinal);
     private List<PrecomputedNodeEntry> _cachedNodeEntries = [];
     private List<NodeRegionSummary> _cachedRegionSummaries = [];
     private NodeRenderState[] _filteredStates = [];
     private long[] _sortKeys = [];
-    private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash, _toolsTier = -1;
+    private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash, _policyGroupsRebuildCount, _toolsTier = -1;
     private bool _suppressRegionEvent, _isCompactWidth, _hasInitialSyncRender, _hasPairsRenderHash, _pendingSuggestUpdate;
     private long _initialEntranceUntilTick, _lastTestSweepUiAt;
     private DispatcherQueueTimer? _expandPairsTimer;
@@ -88,6 +88,13 @@ public sealed partial class NodesView : ShellPageBase {
     internal bool HasRealizedItemsSourceForTest => Initialized && _nodesRepeater.ItemsSource != null;
     internal int CreatedPairRowCountForTest => _pairFactory?.CreatedCount ?? 0;
     internal int RenderedPolicyGroupCardCountForTest => _groupsCardsStack.Children.Count;
+    internal int PolicyGroupsRebuildCountForTest => _policyGroupsRebuildCount;
+    internal SettingsExpanderCard? GetPolicyGroupCardForTest(int index) =>
+        index >= 0 && index < _groupsCardsStack.Children.Count ? _groupsCardsStack.Children[index] as SettingsExpanderCard : null;
+    internal void RefreshPolicyGroupsForTest() {
+        EnsureBuilt(); EnsureGroupsPaneBuilt();
+        RenderPolicyGroupsBody(Ctrl.GetCachedPolicyGroupsView(), Ctrl.Store.CurrentLanguage == "en");
+    }
     internal bool IsToolbarUnclippedAtCurrentWidthForTest => _testAllBtn.ActualWidth > 0 && _topCmdCard.ActualWidth > 0
         && _testAllBtn.TransformToVisual(_topCmdCard).TransformPoint(new(_testAllBtn.ActualWidth, 0)).X
            <= _topCmdCard.ActualWidth - _topCmdCard.BorderThickness.Right + 1.5;
@@ -612,19 +619,14 @@ public sealed partial class NodesView : ShellPageBase {
             : (en ? "Policy groups apply in Rule mode only. Expand a group to switch its outbound."
                   : "以下策略组仅在「规则」模式下生效，展开即可切换出站节点。");
         _countBadge.Set(en ? $"{groups.Count} groups" : $"{groups.Count} 个策略组", groups.Count > 0 ? "teal" : "neutral");
-        var hc = new HashCode();
-        hc.Add(HashCode.Combine(en, ThemeKey, groups.Count, localTakeover, selNode));
-        foreach (var g in groups) {
-            hc.Add(HashCode.Combine(g.Name, g.Type, g.OverrideMode, g.Selectable, _expandedPolicyGroups.Contains(g.Name), g.Choices.Count));
-            foreach (var ch in g.Choices) hc.Add(ch);
-        }
-        var structHash = hc.ToHashCode();
+        var structHash = PolicyGroupRenderHelper.ComputeStructuralHash(groups, en, ThemeKey);
         if (structHash == _lastGroupsStructHash && _groupCardSlots.Count == groups.Count
             && (groups.Count > 0 || _groupsCardsStack.Children.Count > 0)) {
-            for (var i = 0; i < groups.Count; i++) _groupCardSlots[i].Sync(groups[i].CurrentOutbound);
+            for (var i = 0; i < groups.Count; i++) _groupCardSlots[i].Sync(groups[i]);
             return;
         }
         _lastGroupsStructHash = structHash;
+        _policyGroupsRebuildCount++;
         _groupsCardsStack.Children.Clear(); _groupCardSlots.Clear();
         if (groups.Count == 0) {
             _groupsCardsStack.Children.Add(MakeEmptyPanel(en ? "No policy groups in this profile, or built-in rules are enabled."
@@ -638,7 +640,7 @@ public sealed partial class NodesView : ShellPageBase {
     private void AddPolicyGroupCard(PolicyGroupViewItem g, string lang, bool en, string[] modeLabels) {
         string typeUp = g.Type.ToUpperInvariant(), curOvr = g.OverrideMode, curVal = g.CurrentOutbound;
         string FmtChoice(string raw) => raw switch { "direct" => "DIRECT", "reject" => "REJECT", _ => CleanStrategyName(raw, lang) };
-        string FmtSummary(string ob) => g.OverrideMode switch {
+        string FmtSummary(string ovr, string ob) => ovr switch {
             "proxy" => en ? "Proxy" : "强制代理",
             "direct" => en ? "Direct" : "强制直连",
             "reject" => en ? "Reject" : "阻断拒绝",
@@ -656,7 +658,8 @@ public sealed partial class NodesView : ShellPageBase {
             });
         }, fontSize: 13, itemPadding: new(9, 4, 9, 4));
         syncRef = syncMode; syncMode(modeLabels, g.OverrideMode);
-        var canExp = g.Selectable && g.OverrideMode == "source" && g.Choices.Count > 0;
+        var hasExpandableBody = g.Selectable && g.Choices.Count > 0;
+        var canExp = PolicyGroupRenderHelper.CanExpand(g);
         RadioButtons? radios = null; TextBlock? subRef = null;
         var (suppress, radioSeq) = (false, 0);
         void SelectRadioFor(string target) {
@@ -668,9 +671,9 @@ public sealed partial class NodesView : ShellPageBase {
                 radios.SelectedIndex = idx;
             } finally { suppress = false; }
         }
-        var card = new SettingsExpanderCard("\uE8AB", StripLeadingFlagRunes(g.Name), $"{typeUp} · {FmtSummary(curVal)}",
-            modeSel, null, out _, out var subText, canExp && _expandedPolicyGroups.Contains(g.Name), canExp,
-            populateOnExpand: body => {
+        Action<StackPanel>? populateBody = null;
+        if (hasExpandableBody) {
+            populateBody = body => {
                 radios = new() { MaxColumns = _isCompactWidth ? 1 : 3, Header = en ? "Select Outbound Node / Group" : "选择出站节点或子策略组" };
                 for (var i = 0; i < g.Choices.Count; i++)
                     radios.Items.Add(new RadioButton { Content = FmtChoice(g.Choices[i]), Tag = g.Choices[i] });
@@ -691,14 +694,28 @@ public sealed partial class NodesView : ShellPageBase {
                     });
                 };
                 body.Children.Add(radios);
-            }, headerPadding: new(16, 10, 14, 10),
+            };
+        }
+        var card = new SettingsExpanderCard("\uE8AB", StripLeadingFlagRunes(g.Name), $"{typeUp} · {FmtSummary(curOvr, curVal)}",
+            modeSel, null, out _, out var subText, canExp && _expandedPolicyGroups.Contains(g.Name), canExp,
+            populateOnExpand: populateBody, headerPadding: new(16, 10, 14, 10),
             onExpandedChanged: exp => { if (exp) _expandedPolicyGroups.Add(g.Name); else _expandedPolicyGroups.Remove(g.Name); },
             policyStyle: true);
         subRef = subText; _groupsCardsStack.Children.Add(card);
         _groupCardSlots.Add((next => {
-            if (EqI(next, curVal)) return;
-            (curVal, subText.Text) = (next, $"{typeUp} · {FmtSummary(next)}");
-            SelectRadioFor(next);
+            var nextOvr = next.OverrideMode;
+            var nextVal = next.CurrentOutbound;
+            if (modeSel.SelectedItem is not SelectorBarItem { Tag: string selTag } || selTag != nextOvr)
+                syncMode(null, nextOvr);
+            curOvr = nextOvr;
+            var nextCanExp = PolicyGroupRenderHelper.CanExpand(next);
+            card.CanExpand = nextCanExp;
+            SetText(subText, $"{typeUp} · {FmtSummary(nextOvr, nextVal)}");
+            card.IsExpanded = nextCanExp && _expandedPolicyGroups.Contains(g.Name);
+            if (!EqI(nextVal, curVal)) {
+                curVal = nextVal;
+                SelectRadioFor(nextVal);
+            }
         }, compact => { if (radios != null) radios.MaxColumns = compact ? 1 : 3; }
         ));
     }

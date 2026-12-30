@@ -3,7 +3,7 @@
 function Get-DartRepoVersion {
     param(
         [Parameter(Mandatory = $true)][string]$RepoRoot,
-        [string]$Fallback = "3.4.0"
+        [string]$Fallback = "3.5.0"
     )
     $propsPath = Join-Path $RepoRoot "Directory.Build.props"
     if (Test-Path $propsPath) {

@@ -15,6 +15,38 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
+        Entry("3.5.0",
+            "打字搜索与切换策略组更跟手，大订阅加载、更新与查分流更快，网络检测和导出日志不再卡窗口，挂托盘休眠更省内存。",
+            "Smoother typing in search and instant policy-group toggles, faster large-profile loading and updates, " +
+            "non-blocking network checks and log exports, and cleaner memory release in tray sleep.",
+            Sec("\uE721", "搜索不卡输入，切换策略组不闪跳", "Smooth Search Typing & Flicker-Free Policy Groups",
+                ("边打字边搜几万条规则也不卡：在节点、分流规则、实时连接和运行日志里连续输入关键词时不再一顿一顿，" +
+                 "筛选放到后台自动完成，清空搜索也能立刻恢复列表。",
+                 "No typing lag across tens of thousands of rules: typing continuously in Nodes, Rules, Connections, " +
+                 "or Logs now filters smoothly in the background and restores the full list right away when cleared."),
+                ("切换策略组原地刷新不闪烁：展开策略组、修改出站节点或切换「强制代理 / 直连 / 阻断」时直接就地更新卡片，" +
+                 "不再整页重新加载或跳动。",
+                 "In-place policy group updates without page jumps: expanding a group, picking an outbound node, " +
+                 "or toggling Proxy / Direct / Reject updates the card right in place without rebuilding the page.")),
+            Sec("\uE945", "大订阅加载更新更快，挂后台更轻巧", "Faster Large Profiles & Lighter Tray Sleep",
+                ("大配置查分流与刷新订阅更省时：大幅加快含大量节点与自定义 DNS 规则的订阅加载及域名去向查询；" +
+                 "更新订阅时自动记住上次成功的拉取方式一步直连，保存历史备份也不耽误其他操作。",
+                 "Quicker DNS routing checks & one-step subscription updates: profiles with many nodes and custom DNS " +
+                 "rules load and answer route lookups much faster, while subscription refreshes remember the working " +
+                 "request format so updates connect on the first try."),
+                ("退到托盘休眠释放内存更干净：最小化隐藏到右下角托盘进入休眠后，旧配置的缓存会随内存回收一并清空，" +
+                 "长时间挂机依旧保持低内存占用。",
+                 "Cleaner memory release in tray sleep: minimizing Dart to the system tray lets old profile caches " +
+                 "clear out completely during sleep, keeping memory usage low all day.")),
+            Sec("\uE9D9", "网络诊断与导出日志不卡界面，更新校验更安心", "Responsive Diagnostics & Stricter Update Checks",
+                ("网络检测和导出诊断包更快、随时可停：点「检测代理网络状态」或导出脱敏日志与诊断包时多项检查同时进行，" +
+                 "自动抹掉密码和订阅链接的过程在后台完成不再卡住窗口，中途关闭或取消也能立刻停下。",
+                 "Faster, non-blocking network checks & exports: running network diagnostics or exporting redacted " +
+                 "logs and diagnostic bundles runs checks in parallel in the background without freezing the window, " +
+                 "and stops promptly if you cancel."),
+                ("内核与规则库来源校验更严格：构建和校验流程强制核对官方发布签名，防止残缺或异常文件混入。",
+                 "Stricter official core verification: build and verification flows now require official release " +
+                 "provenance checks so incomplete or untrusted binaries are rejected automatically."))),
         Entry("3.4.0",
             "新增二维码扫码导入与生成、全局及单配置覆写、编辑器彩色高亮与一键排版，托盘就能快选节点，超多节点秒开不卡顿。",
             "Import or share via QR codes, customize profiles with overrides, edit YAML with color highlighting " +

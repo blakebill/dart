@@ -4,7 +4,7 @@
     <PropertyGroup>
       <_DartBuildInfoFile>$(IntermediateOutputPath)$(DartBuildInfoClass).g.cs</_DartBuildInfoFile>
       <_DartBuildVersion>$(Version)</_DartBuildVersion>
-      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.4.0</_DartBuildVersion>
+      <_DartBuildVersion Condition="'$(_DartBuildVersion)' == ''">3.5.0</_DartBuildVersion>
     </PropertyGroup>
     <ItemGroup>
       <_DartBuildInfoLines Include="// &lt;auto-generated /&gt;" />

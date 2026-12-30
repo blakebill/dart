@@ -575,6 +575,7 @@ public sealed partial class TransactionJournal(string rootDirectory) {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private PendingTransactionJournal? _cachedDoc;
     private bool _cachedFileExists;
+    private long _cachedCreationUtcTicks;
     private long _cachedLastWriteUtcTicks;
     private long _cachedLength;
     private int _cacheInvalidated;
@@ -653,19 +654,22 @@ public sealed partial class TransactionJournal(string rootDirectory) {
     private void InvalidateCacheLocked() {
         _cachedDoc = null;
         _cachedFileExists = false;
+        _cachedCreationUtcTicks = 0;
         _cachedLastWriteUtcTicks = 0;
         _cachedLength = 0;
     }
 
-    private bool TryGetCachedDocLocked(out PendingTransactionJournal doc, out bool exists, out long ticks, out long length) {
+    private bool TryGetCachedDocLocked(
+        out PendingTransactionJournal doc, out bool exists, out long createdTicks, out long writeTicks, out long length) {
         if (Interlocked.Exchange(ref _cacheInvalidated, 0) != 0) InvalidateCacheLocked();
         var info = new FileInfo(JournalPath);
         exists = info.Exists;
-        ticks = exists ? info.LastWriteTimeUtc.Ticks : 0L;
+        createdTicks = exists ? info.CreationTimeUtc.Ticks : 0L;
+        writeTicks = exists ? info.LastWriteTimeUtc.Ticks : 0L;
         length = exists ? info.Length : 0L;
         if (_cachedDoc != null
             && _cachedFileExists == exists
-            && (!exists || (_cachedLastWriteUtcTicks == ticks && _cachedLength == length))) {
+            && (!exists || (_cachedCreationUtcTicks == createdTicks && _cachedLastWriteUtcTicks == writeTicks && _cachedLength == length))) {
             doc = CloneDoc(_cachedDoc);
             return true;
         }
@@ -673,16 +677,17 @@ public sealed partial class TransactionJournal(string rootDirectory) {
         return false;
     }
 
-    private void StoreCacheLocked(PendingTransactionJournal doc, bool exists, long ticks, long length) {
+    private void StoreCacheLocked(PendingTransactionJournal doc, bool exists, long createdTicks, long writeTicks, long length) {
         _cachedDoc = CloneDoc(doc);
         _cachedFileExists = exists;
-        _cachedLastWriteUtcTicks = ticks;
+        _cachedCreationUtcTicks = createdTicks;
+        _cachedLastWriteUtcTicks = writeTicks;
         _cachedLength = length;
     }
 
     private void UpdateCacheAfterWriteLocked(PendingTransactionJournal doc) {
         var info = new FileInfo(JournalPath);
-        if (info.Exists) StoreCacheLocked(doc, true, info.LastWriteTimeUtc.Ticks, info.Length);
+        if (info.Exists) StoreCacheLocked(doc, true, info.CreationTimeUtc.Ticks, info.LastWriteTimeUtc.Ticks, info.Length);
         else InvalidateCacheLocked();
     }
 
@@ -946,13 +951,13 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             error = SanitizeReason(ex?.Message) ?? "Simulated transaction journal read fault.";
             return false;
         }
-        if (TryGetCachedDocLocked(out doc, out var exists, out var ticks, out var length)) {
+        if (TryGetCachedDocLocked(out doc, out var exists, out var createdTicks, out var writeTicks, out var length)) {
             error = null;
             return true;
         }
         if (!exists) {
             doc = new() { Version = CurrentVersion };
-            StoreCacheLocked(doc, false, 0L, 0L);
+            StoreCacheLocked(doc, false, 0L, 0L, 0L);
             error = null;
             return true;
         }
@@ -967,7 +972,7 @@ public sealed partial class TransactionJournal(string rootDirectory) {
                 return false;
             }
             doc = NormalizeParsed(parsed);
-            StoreCacheLocked(doc, true, ticks, length);
+            StoreCacheLocked(doc, true, createdTicks, writeTicks, length);
             error = null;
             return true;
         } catch (Exception ex) {
@@ -984,11 +989,11 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             var ex = rf();
             return (false, new() { Version = CurrentVersion }, SanitizeReason(ex?.Message) ?? "Simulated transaction journal read fault.");
         }
-        if (TryGetCachedDocLocked(out var cached, out var exists, out var ticks, out var length))
+        if (TryGetCachedDocLocked(out var cached, out var exists, out var createdTicks, out var writeTicks, out var length))
             return (true, cached, null);
         if (!exists) {
             PendingTransactionJournal empty = new() { Version = CurrentVersion };
-            StoreCacheLocked(empty, false, 0L, 0L);
+            StoreCacheLocked(empty, false, 0L, 0L, 0L);
             return (true, empty, null);
         }
         try {
@@ -1001,7 +1006,7 @@ public sealed partial class TransactionJournal(string rootDirectory) {
                 return (false, new() { Version = CurrentVersion }, "Transaction journal document was empty or null.");
             }
             var doc = NormalizeParsed(parsed);
-            StoreCacheLocked(doc, true, ticks, length);
+            StoreCacheLocked(doc, true, createdTicks, writeTicks, length);
             return (true, doc, null);
         } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
             throw;

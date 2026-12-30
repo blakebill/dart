@@ -1491,7 +1491,10 @@ public static partial class CoreConfigBuilder {
     private sealed class EffectiveDnsCacheKey(
         HydratedSubscription? profile, bool useProfileDns, bool enableDnsOverride, bool enableTun, bool useBuiltinRules,
         string clashMode, string dnsLocal, string dnsRemote, string mainConfigYaml, string ruleOverridesKey) : IEquatable<EffectiveDnsCacheKey> {
-        public HydratedSubscription? Profile { get; } = profile;
+        private readonly WeakReference<HydratedSubscription>? _profileRef = profile != null ? new(profile) : null;
+        private readonly int _profileHash = RuntimeHelpers.GetHashCode(profile);
+        private readonly long _profileRev = profile?.ContentRevision ?? 0;
+        private readonly string _profileCfgHash = profile?.ConfigHash ?? "";
         public bool UseProfileDns { get; } = useProfileDns;
         public bool EnableDnsOverride { get; } = enableDnsOverride;
         public bool EnableTun { get; } = enableTun;
@@ -1501,10 +1504,18 @@ public static partial class CoreConfigBuilder {
         public string DnsRemote { get; } = dnsRemote;
         public string MainConfigYaml { get; } = mainConfigYaml;
         public string RuleOverridesKey { get; } = ruleOverridesKey;
+        public bool IsDead => _profileRef != null && !_profileRef.TryGetTarget(out _);
 
         public bool Equals(EffectiveDnsCacheKey? other) =>
             other != null
-            && ReferenceEquals(Profile, other.Profile)
+            && ((_profileRef == null && other._profileRef == null)
+                || (_profileRef != null && other._profileRef != null
+                    && _profileHash == other._profileHash
+                    && _profileRev == other._profileRev
+                    && Eq(_profileCfgHash, other._profileCfgHash)
+                    && _profileRef.TryGetTarget(out var p1)
+                    && other._profileRef.TryGetTarget(out var p2)
+                    && ReferenceEquals(p1, p2)))
             && UseProfileDns == other.UseProfileDns
             && EnableDnsOverride == other.EnableDnsOverride
             && EnableTun == other.EnableTun
@@ -1518,7 +1529,9 @@ public static partial class CoreConfigBuilder {
         public override bool Equals(object? obj) => obj is EffectiveDnsCacheKey other && Equals(other);
         public override int GetHashCode() {
             HashCode hc = new();
-            hc.Add(RuntimeHelpers.GetHashCode(Profile));
+            hc.Add(_profileHash);
+            hc.Add(_profileRev);
+            hc.Add(_profileCfgHash, OrdCmp);
             hc.Add(UseProfileDns);
             hc.Add(EnableDnsOverride);
             hc.Add(EnableTun);
@@ -1558,6 +1571,8 @@ public static partial class CoreConfigBuilder {
             string.IsNullOrWhiteSpace(s.MainConfigYaml) ? "" : s.MainConfigYaml,
             BuildRuleOverridesCacheKey(s.RuleOverrides));
         lock (EffectiveDnsCacheLock) {
+            for (var i = EffectiveDnsCache.Count - 1; i >= 0; i--)
+                if (EffectiveDnsCache[i].Key.IsDead) EffectiveDnsCache.RemoveAt(i);
             for (var i = 0; i < EffectiveDnsCache.Count; i++) {
                 if (!EffectiveDnsCache[i].Key.Equals(key)) continue;
                 var hit = EffectiveDnsCache[i];
@@ -1594,11 +1609,9 @@ public static partial class CoreConfigBuilder {
         var snapshot = new EffectiveDnsSnapshot(mainOverlay, hosts, psPol, tmPol, customDirect, customFallback);
 
         lock (EffectiveDnsCacheLock) {
-            for (var i = 0; i < EffectiveDnsCache.Count; i++) {
-                if (!EffectiveDnsCache[i].Key.Equals(key)) continue;
-                EffectiveDnsCache.RemoveAt(i);
-                break;
-            }
+            for (var i = EffectiveDnsCache.Count - 1; i >= 0; i--)
+                if (EffectiveDnsCache[i].Key.IsDead || EffectiveDnsCache[i].Key.Equals(key))
+                    EffectiveDnsCache.RemoveAt(i);
             if (EffectiveDnsCache.Count >= EffectiveDnsCacheCapacity) EffectiveDnsCache.RemoveAt(EffectiveDnsCache.Count - 1);
             EffectiveDnsCache.Insert(0, (key, snapshot));
         }

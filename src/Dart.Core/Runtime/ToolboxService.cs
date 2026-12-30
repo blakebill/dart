@@ -370,7 +370,7 @@ public sealed partial class ToolboxService(
         var listeners = Win32Native.QueryTcpListenersByPort();
         return [.. await CA(Task.WhenAll(ports.Select(async port => {
             var sw = Stopwatch.StartNew(); var hasL = listeners.TryGetValue(port, out var pid);
-            var open = hasL && await CA(CoreManager.IsPortOpenAsync(port, 500)); sw.Stop();
+            var open = hasL && await CA(CoreManager.IsPortOpenAsync(port, 500, ct)); sw.Stop();
             var role = port == s.MixedPort ? "mixed" : port == s.ClashApiPort ? "clash-api" : "custom";
             var expected = running && role != "custom";
             var owner = hasL ? Try(() => { using var p = Process.GetProcessById(pid); return p.ProcessName; }, $"PID {pid}") : null;
@@ -596,8 +596,10 @@ public sealed partial class ToolboxService(
         Task<(bool Open, long Ms)> Port(int p) => ProbePortOverrideForTest is { } portOv
             ? portOv(p, ct)
             : RunTimedAsync(1000, ct,
-                async (_, sw) => (await CA(CoreManager.IsPortOpenAsync(p, 800)), sw.ElapsedMilliseconds),
+                async (t, sw) => (await CA(CoreManager.IsPortOpenAsync(p, 800, t)), sw.ElapsedMilliseconds),
                 static (_, sw) => (false, sw.ElapsedMilliseconds));
+        Task<(string? Ip, long Ms, string? Error)> Egress(int p) =>
+            ProbeEgressIpOverrideForTest is { } ov ? ov(p, ct) : ProbeEgressIpAsync(p, ct);
         var apiT = !running
             ? Task.FromResult<(NetworkDiagCheck, FletchInfoResponse?)>((Check("clashApi", "skip", "Fletch stopped"), null))
             : RunTimedAsync<(NetworkDiagCheck, FletchInfoResponse?)>(6000, ct, async (t, sw) => {
@@ -612,13 +614,8 @@ public sealed partial class ToolboxService(
         var dnsT = ProbeSystemDnsOverrideForTest is { } dnsOv
             ? dnsOv("www.gstatic.com", ct)
             : ProbeSystemDnsAsync("www.gstatic.com", ct);
-        var dIpT = ProbeEgressIpOverrideForTest is { } egressOv
-            ? egressOv(0, ct)
-            : ProbeEgressIpAsync(0, ct);
-        var (mT, aT) = (Port(s.MixedPort), Port(s.ClashApiPort));
-        var pIpT = running
-            ? (ProbeEgressIpOverrideForTest is { } proxyEgressOv ? proxyEgressOv(s.MixedPort, ct) : ProbeEgressIpAsync(s.MixedPort, ct))
-            : Task.FromResult<(string?, long, string?)>((null, 0L, null));
+        var (mT, aT, dIpT) = (Port(s.MixedPort), Port(s.ClashApiPort), Egress(0));
+        var pIpT = running ? Egress(s.MixedPort) : Task.FromResult<(string?, long, string?)>((null, 0L, null));
         await CA(Task.WhenAll(mT, aT, apiT, dnsT, dIpT, pIpT));
         var ((mOpen, mMs), (aOpen, aMs), (apiChk, fi)) = (mT.Result, aT.Result, apiT.Result);
         var (dns, (dIp, dMs, dErr), (pIp, pMs, pErr)) = (dnsT.Result, dIpT.Result, pIpT.Result);
@@ -659,13 +656,11 @@ public sealed partial class ToolboxService(
     public async Task<string> ExportDiagnosticBundleAsync(string destinationPath, bool systemProxyOn, CancellationToken ct = default) {
         ct.ThrowIfCancellationRequested();
         var matcherTask = GetCachedSecretMatcherAsync(ct);
-        var diagTask = RunNetworkDiagnosticsCoreAsync(systemProxyOn, ct);
-        var verTask = core.GetCoreVersionAsync(ct);
+        var diagTask = Task.Run(() => RunNetworkDiagnosticsCoreAsync(systemProxyOn, ct), ct);
+        var verTask = Task.Run(() => core.GetCoreVersionAsync(ct), ct);
         await CA(Task.WhenAll(matcherTask, diagTask, verTask));
         ct.ThrowIfCancellationRequested();
-        var matcher = matcherTask.Result;
-        var (diag, fi) = diagTask.Result;
-        var ver = verTask.Result;
+        var (matcher, (diag, fi), ver) = (matcherTask.Result, diagTask.Result, verTask.Result);
         var (s, sub) = (store.GetSettings(), store.GetSubscriptionMetadata(store.ActiveSubId));
         foreach (var ch in diag.Checks) ch.Detail = RedactWithMatcher(ch.Detail, matcher);
         var logs = core.GetRecentLogs();

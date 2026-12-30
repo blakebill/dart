@@ -305,7 +305,7 @@ public sealed partial class CoreManager : IDisposable {
             ? "Fletch binary not found. Please check Core settings." : "未找到 Fletch 内核文件，请前往「设置」检查运行内核。");
         foreach (var (p, en, zh) in new[] { (mixedPort, "Mixed proxy port", "混合代理端口"),
             (clashApiPort, "Clash API port", "控制接口端口") })
-            if (Win32Native.AreLoopbackTcpPortsListening(p, 0) && await CA(IsPortOpenAsync(p)))
+            if (Win32Native.AreLoopbackTcpPortsListening(p, 0) && await CA(IsPortOpenAsync(p, ct: ct)))
                 throw new InvalidOperationException(isEn ? $"{en} {p} is already in use by another process."
                     : $"{zh} {p} 已被其他程序占用。");
         await CA(Fu.WriteTextAtomicAsync(ConfigYamlPath, yamlContent, flushToDisk: false, ct));
@@ -369,11 +369,11 @@ public sealed partial class CoreManager : IDisposable {
                 if (Win32Native.TryCheckLoopbackTcpPortsListening(mixedPort, clashApiPort, pid.Value, out lastMixed, out lastApi)) {
                     portsOk = (lastMixed && lastApi)
                         || (Win32Native.AreLoopbackTcpPortsListening(mixedPort, clashApiPort, 0)
-                            && (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80)))
-                            && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80))));
+                            && (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80, ct)))
+                            && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80, ct))));
                 } else {
-                    portsOk = (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80)))
-                        && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80)));
+                    portsOk = (lastMixed = await CA(IsPortOpenAsync(mixedPort, 80, ct)))
+                        && (lastApi = await CA(IsPortOpenAsync(clashApiPort, 80, ct)));
                 }
                 var tunOk = !enableTun || Volatile.Read(ref tunLogReady) != 0;
                 if (!tunOk && portsOk && !(tunOk = TunAdapterService.HasActiveTunInterface()) && Volatile.Read(ref tunRetrying) == 0
@@ -432,8 +432,8 @@ public sealed partial class CoreManager : IDisposable {
         || line.Contains("exited unexpectedly", IC) || line.Contains(" error", IC) ? "error"
         : line.Contains("level=warn", IC) || line.Contains(" warning", IC) ? "warning"
         : line.Contains("level=debug", IC) || line.Contains("level=trace", IC) ? "debug" : "info";
-    public static Task<bool> IsPortOpenAsync(int port, int timeoutMs = 250) => TryAsync(async () => {
-        using var c = new TcpClient(); using var cts = new CancellationTokenSource(timeoutMs);
+    public static Task<bool> IsPortOpenAsync(int port, int timeoutMs = 250, CancellationToken ct = default) => TryAsync(async () => {
+        using var c = new TcpClient(); using var cts = TimeoutCts(timeoutMs, ct);
         await CA(c.ConnectAsync("127.0.0.1", port, cts.Token)); return true;
     });
     internal static async Task<(int ExitCode, string StdOut, string StdErr)> RunCapturedProcessAsync(

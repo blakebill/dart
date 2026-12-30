@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
@@ -142,51 +141,34 @@ public sealed class RuleService(AppStore store, RuleServiceHooks? hooks = null) 
     private async Task<DeferredRefreshMutation> RefreshRemoteRuleSetCoreAsync(
         string id, bool applyImmediately, bool trimOnExit, CancellationToken ct) {
         if (Blank(id)) throw new KeyNotFoundException("Rule-set not found.");
-        var (txId, sw) = (BeginTxLog("RefreshRemoteRuleSet", id), Stopwatch.StartNew());
         using var linkedCts = RegisterCrsRefresh(id, ct);
         var rct = linkedCts.Token;
         try {
-            if (!_store.TryBeginCustomRuleSetRefresh(id, NowMs(), out var ticket))
-                throw new KeyNotFoundException("Rule-set not found.");
-            var fetch = _hooks.FetchRemoteRuleSetAsync ?? SubscriptionService.FetchRemoteRuleSetAsync;
-            List<string> rules;
-            try { rules = await CA(fetch(ticket.Url, ticket.Target, RunningProxyPort, rct)); } catch (OperationCanceledException) when (rct.IsCancellationRequested) { throw; } catch (Exception err) {
-                _store.TryCommitCustomRuleSetRefresh(in ticket, null, err.Message, 0, out _, out _, out _);
-                throw;
-            }
-            if (!_store.TryCommitCustomRuleSetRefresh(in ticket, rules, null, NowMs(),
-                out var status, out var prev, out var saved)) {
-                throw status switch {
-                    RefreshCommitStatus.Deleted or RefreshCommitStatus.Replaced =>
-                        new KeyNotFoundException("Rule-set was deleted or replaced during update."),
-                    RefreshCommitStatus.SourceChanged or RefreshCommitStatus.ContentSuperseded =>
-                        new OperationSupersededException("remote-ruleset-refresh", rct),
-                    _ => new InvalidOperationException($"Rule-set refresh commit failed ({status}).")
-                };
-            }
-            var expectedGen = saved!.ObjectGeneration;
-            var expectedRev = saved.ContentRevision;
-            var rollback = prev!;
-            var mutation = new DeferredRefreshMutation(
-                saved.Enabled,
-                () => _store.TryRollbackCustomRuleSetContent(id, expectedGen, expectedRev, rollback, out _));
-            if (applyImmediately) {
-                await CA(ApplyRuntimeMutationOrRollbackAsync(mutation.AffectsRuntime, mutation.TryRollback,
-                    "remote rule-set update", rct));
-            }
-            EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            return mutation;
-        } catch (OperationSupersededException ex) {
-            EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        } catch (OperationCanceledException ex) {
-            EndTxLog(txId, "RefreshRemoteRuleSet", OperationResultStatus.Cancelled, sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        } catch (Exception ex) {
-            EndTxLog(txId, "RefreshRemoteRuleSet",
-                ex is OperationRecoveryException ore ? ore.Status : OperationResultStatus.FailedWithoutChange,
-                sw.ElapsedMilliseconds, ex.Message);
-            throw;
+            return await CA(RunRefreshWithTxLogAsync("RefreshRemoteRuleSet", id, async () => {
+                if (!_store.TryBeginCustomRuleSetRefresh(id, NowMs(), out var ticket))
+                    throw new KeyNotFoundException("Rule-set not found.");
+                var fetch = _hooks.FetchRemoteRuleSetAsync ?? SubscriptionService.FetchRemoteRuleSetAsync;
+                List<string> rules;
+                try { rules = await CA(fetch(ticket.Url, ticket.Target, RunningProxyPort, rct)); } catch (OperationCanceledException) when (rct.IsCancellationRequested) { throw; } catch (Exception err) {
+                    _store.TryCommitCustomRuleSetRefresh(in ticket, null, err.Message, 0, out _, out _, out _);
+                    throw;
+                }
+                if (!_store.TryCommitCustomRuleSetRefresh(in ticket, rules, null, NowMs(),
+                    out var status, out var prev, out var saved)) {
+                    ThrowRefreshCommitFailure(status, "Rule-set", "remote-ruleset-refresh", rct);
+                }
+                var expectedGen = saved!.ObjectGeneration;
+                var expectedRev = saved.ContentRevision;
+                var rollback = prev!;
+                var mutation = new DeferredRefreshMutation(
+                    saved.Enabled,
+                    () => _store.TryRollbackCustomRuleSetContent(id, expectedGen, expectedRev, rollback, out _));
+                if (applyImmediately) {
+                    await CA(ApplyRuntimeMutationOrRollbackAsync(mutation.AffectsRuntime, mutation.TryRollback,
+                        "remote rule-set update", rct));
+                }
+                return mutation;
+            }));
         } finally {
             UnregisterCrsRefresh(id, linkedCts);
             if (trimOnExit) TrimIfDeepSleep(true);

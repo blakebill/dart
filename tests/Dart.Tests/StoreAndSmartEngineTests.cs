@@ -5837,6 +5837,415 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal("Node-A-Sync", Assert.Single(history.Load("profile-a")!.Nodes).Name);
     }
 
+    private sealed class RecordingMutationHost : IMutationServiceHost
+    {
+        private long _nextTxId;
+        public bool IsEnglish => true;
+        public List<(long TxId, string Operation, string? ResourceId)> Begins { get; } = [];
+        public List<(long TxId, string Operation, OperationResultStatus Status, long ElapsedMs, string? Detail)> Ends { get; } = [];
+        public List<string> Events { get; } = [];
+
+        public void Reset()
+        {
+            Begins.Clear();
+            Ends.Clear();
+            Events.Clear();
+        }
+
+        public void MarkSavedPendingStartIfStopped() => Events.Add("MarkSavedPendingStartIfStopped");
+        public void RefreshRecoverySummary() => Events.Add("RefreshRecoverySummary");
+        public void RaiseStateChanged() => Events.Add("RaiseStateChanged");
+        public void Log(string message) => Events.Add($"Log:{message}");
+
+        public long BeginTxLog(string operation, string? resourceId = null)
+        {
+            var txId = Interlocked.Increment(ref _nextTxId);
+            Begins.Add((txId, operation, resourceId));
+            Events.Add($"BeginTxLog:{operation}:{resourceId}");
+            return txId;
+        }
+
+        public void EndTxLog(long txId, string operation, OperationResultStatus status, long elapsedMs, string? detail = null)
+        {
+            Ends.Add((txId, operation, status, elapsedMs, detail));
+            Events.Add($"EndTxLog:{operation}:{status}");
+        }
+    }
+
+    private sealed class RefreshHelperProbeService(IMutationServiceHost host) : MutationServiceBase(host)
+    {
+        public static void InvokeThrowRefreshCommitFailure(
+            RefreshCommitStatus status, string entityLabel, string lane, CancellationToken ct) =>
+            ThrowRefreshCommitFailure(status, entityLabel, lane, ct);
+
+        public Task<T> InvokeRunRefreshWithTxLogAsync<T>(string operation, string resourceId, Func<Task<T>> work) =>
+            RunRefreshWithTxLogAsync(operation, resourceId, work);
+    }
+
+    [Fact]
+    public void MutationServiceBase_ThrowRefreshCommitFailure_MapsEveryStatusWithExactMessage()
+    {
+        using var cts = new CancellationTokenSource();
+        var ct = cts.Token;
+
+        foreach (var (entityLabel, lane) in new[] { ("Rule-set", "remote-ruleset-refresh"), ("Subscription", "subscription-refresh") })
+        {
+            var deletedEx = Assert.Throws<KeyNotFoundException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(RefreshCommitStatus.Deleted, entityLabel, lane, ct));
+            Assert.Equal($"{entityLabel} was deleted or replaced during update.", deletedEx.Message);
+
+            var replacedEx = Assert.Throws<KeyNotFoundException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(RefreshCommitStatus.Replaced, entityLabel, lane, ct));
+            Assert.Equal($"{entityLabel} was deleted or replaced during update.", replacedEx.Message);
+
+            var sourceChangedEx = Assert.Throws<OperationSupersededException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(RefreshCommitStatus.SourceChanged, entityLabel, lane, ct));
+            Assert.Equal($"Operation on lane '{lane}' was superseded by a newer request.", sourceChangedEx.Message);
+            Assert.Equal(ct, sourceChangedEx.CancellationToken);
+
+            var supersededEx = Assert.Throws<OperationSupersededException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(RefreshCommitStatus.ContentSuperseded, entityLabel, lane, ct));
+            Assert.Equal($"Operation on lane '{lane}' was superseded by a newer request.", supersededEx.Message);
+            Assert.Equal(ct, supersededEx.CancellationToken);
+
+            var committedEx = Assert.Throws<InvalidOperationException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(RefreshCommitStatus.Committed, entityLabel, lane, ct));
+            Assert.Equal($"{entityLabel} refresh commit failed ({RefreshCommitStatus.Committed}).", committedEx.Message);
+
+            const RefreshCommitStatus unknownStatus = (RefreshCommitStatus)99;
+            var unknownEx = Assert.Throws<InvalidOperationException>(() =>
+                RefreshHelperProbeService.InvokeThrowRefreshCommitFailure(unknownStatus, entityLabel, lane, ct));
+            Assert.Equal($"{entityLabel} refresh commit failed ({unknownStatus}).", unknownEx.Message);
+        }
+    }
+
+    [Fact]
+    public async Task RuleService_RefreshRemoteRuleSet_LogsEveryTxOutcome_MapsCommitFailures_AndOrdersFinally()
+    {
+        var dir = Path.Combine(_tempDir, "rulesvc-refresh-helpers");
+        var store = new AppStore(dir);
+        var host = new RecordingMutationHost();
+        var activeOrIntended = false;
+        Func<string, string, int, CancellationToken, Task<List<string>>>? fetchRuleSet = null;
+        Func<CancellationToken, Task>? restartCore = null;
+        Func<Exception, string, Task>? recoverCore = null;
+
+        var svc = new RuleService(store, new RuleServiceHooks
+        {
+            Host = host,
+            IsActiveOrIntended = () => activeOrIntended,
+            RestartCoreIfRunningAsync = ct => restartCore != null ? restartCore(ct) : Task.CompletedTask,
+            RecoverRunningCoreAfterRollbackAsync = (ex, label) => recoverCore != null ? recoverCore(ex, label) : Task.CompletedTask,
+            TrimIfDeepSleep = compact => host.Events.Add($"TrimIfDeepSleep:{compact}"),
+            FetchRemoteRuleSetAsync = (url, target, port, ct) => fetchRuleSet!(url, target, port, ct)
+        });
+
+        // 1. Blank id throws before BeginTxLog / TrimIfDeepSleep
+        foreach (var blankId in new[] { "", "   " })
+        {
+            host.Reset();
+            var blankEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshRemoteRuleSetAsync(blankId));
+            Assert.Equal("Rule-set not found.", blankEx.Message);
+            Assert.Empty(host.Begins);
+            Assert.Empty(host.Ends);
+            Assert.Empty(host.Events);
+        }
+
+        // 2. Succeeded + EndTxLog runs before TrimIfDeepSleep
+        var crs = store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = "crs-tx-test", Name = "Remote Rules", Url = "https://rules.example/v1.txt",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,old.example,DIRECT"]
+        });
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) => Task.FromResult<List<string>>(["DOMAIN-SUFFIX,new.example,DIRECT"]);
+        await svc.RefreshRemoteRuleSetAsync(crs.Id);
+
+        var okBegin = Assert.Single(host.Begins);
+        var okEnd = Assert.Single(host.Ends);
+        Assert.Equal("RefreshRemoteRuleSet", okBegin.Operation);
+        Assert.Equal(crs.Id, okBegin.ResourceId);
+        Assert.Equal(okBegin.TxId, okEnd.TxId);
+        Assert.Equal("RefreshRemoteRuleSet", okEnd.Operation);
+        Assert.Equal(OperationResultStatus.Succeeded, okEnd.Status);
+        Assert.Null(okEnd.Detail);
+        Assert.True(host.Events.IndexOf("EndTxLog:RefreshRemoteRuleSet:Succeeded") < host.Events.IndexOf("TrimIfDeepSleep:True"));
+
+        // 3. SourceChanged -> OperationSupersededException + Superseded tx log
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) =>
+        {
+            var cur = store.GetCustomRuleSet(crs.Id)!;
+            cur.Url = "https://rules.example/v2.txt";
+            store.SaveCustomRuleSet(cur);
+            return Task.FromResult<List<string>>(["DOMAIN-SUFFIX,stale-source.example,DIRECT"]);
+        };
+        var srcEx = await Assert.ThrowsAsync<OperationSupersededException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal("Operation on lane 'remote-ruleset-refresh' was superseded by a newer request.", srcEx.Message);
+        var srcEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Superseded, srcEnd.Status);
+        Assert.Equal(srcEx.Message, srcEnd.Detail);
+
+        // 4. ContentSuperseded -> OperationSupersededException + Superseded tx log
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) =>
+        {
+            var cur = store.GetCustomRuleSet(crs.Id)!;
+            cur.Rules = ["DOMAIN-SUFFIX,concurrent-content.example,DIRECT"];
+            store.SaveCustomRuleSet(cur);
+            return Task.FromResult<List<string>>(["DOMAIN-SUFFIX,stale-content.example,DIRECT"]);
+        };
+        var contentEx = await Assert.ThrowsAsync<OperationSupersededException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal("Operation on lane 'remote-ruleset-refresh' was superseded by a newer request.", contentEx.Message);
+        var contentEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Superseded, contentEnd.Status);
+        Assert.Equal(contentEx.Message, contentEnd.Detail);
+
+        // 5. Replaced -> KeyNotFoundException + FailedWithoutChange tx log
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) =>
+        {
+            Assert.True(store.RemoveCustomRuleSet(crs.Id));
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = crs.Id, Name = "Replaced Rules", Url = "https://rules.example/v2.txt",
+                Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,replaced.example,DIRECT"]
+            });
+            return Task.FromResult<List<string>>(["DOMAIN-SUFFIX,stale-replaced.example,DIRECT"]);
+        };
+        var replacedEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal("Rule-set was deleted or replaced during update.", replacedEx.Message);
+        var replacedEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, replacedEnd.Status);
+        Assert.Equal(replacedEx.Message, replacedEnd.Detail);
+
+        // 6. Deleted -> KeyNotFoundException + FailedWithoutChange tx log
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) =>
+        {
+            Assert.True(store.RemoveCustomRuleSet(crs.Id));
+            return Task.FromResult<List<string>>(["DOMAIN-SUFFIX,stale-deleted.example,DIRECT"]);
+        };
+        var deletedEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal("Rule-set was deleted or replaced during update.", deletedEx.Message);
+        var deletedEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, deletedEnd.Status);
+        Assert.Equal(deletedEx.Message, deletedEnd.Detail);
+
+        // Re-create rule-set for remaining tx-log outcome checks
+        store.SaveCustomRuleSet(new HydratedCustomRuleSet
+        {
+            Id = crs.Id, Name = "Remote Rules", Url = "https://rules.example/v3.txt",
+            Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,base.example,DIRECT"]
+        });
+
+        // 7. Cancelled -> OperationCanceledException + Cancelled tx log (not Superseded)
+        host.Reset();
+        using var callerCts = new CancellationTokenSource();
+        fetchRuleSet = async (_, _, _, ct) =>
+        {
+            callerCts.Cancel();
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return ["DOMAIN-SUFFIX,never.example,DIRECT"];
+        };
+        var cancelEx = await Assert.ThrowsAsync<TaskCanceledException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id, callerCts.Token));
+        Assert.IsNotType<OperationSupersededException>(cancelEx);
+        var cancelEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Cancelled, cancelEnd.Status);
+        Assert.Equal(cancelEx.Message, cancelEnd.Detail);
+
+        // 8. Generic exception -> FailedWithoutChange tx log
+        host.Reset();
+        fetchRuleSet = (_, _, _, _) => Task.FromException<List<string>>(new InvalidOperationException("crs fetch boom"));
+        var failEx = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal("crs fetch boom", failEx.Message);
+        var failEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, failEnd.Status);
+        Assert.Equal("crs fetch boom", failEnd.Detail);
+
+        // 9. OperationRecoveryException -> preserves ore.Status + EndTxLog before TrimIfDeepSleep
+        host.Reset();
+        activeOrIntended = true;
+        fetchRuleSet = (_, _, _, _) => Task.FromResult<List<string>>(["DOMAIN-SUFFIX,apply-fail.example,DIRECT"]);
+        restartCore = _ => Task.FromException(new InvalidOperationException("apply boom"));
+        recoverCore = (primaryEx, _) => Task.FromException(new OperationRecoveryException(
+            "recovery failed", OperationResultStatus.FailedWithRecoveryRequired, primaryEx, new InvalidOperationException("rec boom")));
+        var recEx = await Assert.ThrowsAsync<OperationRecoveryException>(() => svc.RefreshRemoteRuleSetAsync(crs.Id));
+        Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recEx.Status);
+        var recEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recEnd.Status);
+        Assert.Equal("recovery failed", recEnd.Detail);
+        Assert.True(host.Events.IndexOf("EndTxLog:RefreshRemoteRuleSet:FailedWithRecoveryRequired") < host.Events.IndexOf("TrimIfDeepSleep:True"));
+    }
+
+    [Fact]
+    public async Task SubscriptionNodeService_RefreshSubscription_LogsEveryTxOutcome_MapsCommitFailures_AndOrdersFinally()
+    {
+        var dir = Path.Combine(_tempDir, "subsvc-refresh-helpers");
+        var store = new AppStore(dir);
+        var history = new ProfileHistoryStore(dir);
+        var txJournal = new TransactionJournal(dir);
+        var recovery = new RecoveryCoordinator(txJournal);
+        using var ops = new OperationCoordinator();
+        using var api = new ClashApiClient();
+        using var core = new CoreManager(store, dir);
+        using var sysProxy = new SystemProxyService(store, new NoopSystemProxyBackend());
+        var conns = new ConnectionSnapshotService(api);
+        var tracker = new ConfigApplyTracker(ConfigInputSnapshot.Create(
+            null, null, null, 0, 0, [], store.GetSettings(), null, null));
+        var runtime = new RuntimeService(core, api, sysProxy, conns, ops, tracker);
+        var host = new RecordingMutationHost();
+
+        Func<string, int, CancellationToken, int, Task<FetchedSubscriptionResult>>? mockFetch = null;
+        Func<CancellationToken, Task>? restartCore = null;
+        Func<CancellationToken, Task>? startCore = null;
+
+        var svc = new SubscriptionNodeService(store, history, txJournal, recovery, runtime, tracker, new SubscriptionNodeServiceHooks
+        {
+            Host = host,
+            FetchSubscriptionAsync = (url, port, ct, fb) => mockFetch!(url, port, ct, fb),
+            RestartCoreIfRunningAsync = ct => restartCore != null ? restartCore(ct) : Task.CompletedTask,
+            StartCoreAsync = ct => startCore != null ? startCore(ct) : Task.CompletedTask,
+            TrimIfDeepSleep = compact => host.Events.Add($"TrimIfDeepSleep:{compact}")
+        }, core);
+
+        static FetchedSubscriptionResult MakeFetched(string nodeName, string server)
+        {
+            var raw = $"proxies:\n  - {{ name: {nodeName}, type: ss, server: {server}, port: 8388, cipher: aes-128-gcm, password: pw }}\n";
+            return new FetchedSubscriptionResult { Raw = raw, Parsed = SubscriptionService.ParseContent(raw) };
+        }
+
+        static HydratedSubscription MakeSub(string id, string url, string nodeName, string server) => new()
+        {
+            Id = id,
+            Name = "Refresh Sub",
+            Url = url,
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = nodeName, Type = "ss", Server = server, Port = 8388, Cipher = "aes-128-gcm", Password = "pw" }],
+            Raw = $"proxies:\n  - {{ name: {nodeName}, type: ss, server: {server}, port: 8388, cipher: aes-128-gcm, password: pw }}\n"
+        };
+
+        // 1. Blank id throws before BeginTxLog / TrimIfDeepSleep
+        foreach (var blankId in new[] { "", "   " })
+        {
+            host.Reset();
+            var blankEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshSubscriptionAsync(blankId));
+            Assert.Equal("Subscription not found.", blankEx.Message);
+            Assert.Empty(host.Begins);
+            Assert.Empty(host.Ends);
+            Assert.Empty(host.Events);
+        }
+
+        // 2. Succeeded + EndTxLog runs before TrimIfDeepSleep
+        var sub = store.SaveSubscription(MakeSub("sub-tx-test", "https://sub.example/v1", "V1-Node", "1.1.1.1"), true);
+        host.Reset();
+        mockFetch = (_, _, _, _) => Task.FromResult(MakeFetched("V2-Node", "2.2.2.2"));
+        await svc.RefreshSubscriptionAsync(sub.Id);
+
+        var okBegin = Assert.Single(host.Begins);
+        var okEnd = Assert.Single(host.Ends);
+        Assert.Equal("RefreshSubscription", okBegin.Operation);
+        Assert.Equal(sub.Id, okBegin.ResourceId);
+        Assert.Equal(okBegin.TxId, okEnd.TxId);
+        Assert.Equal("RefreshSubscription", okEnd.Operation);
+        Assert.Equal(OperationResultStatus.Succeeded, okEnd.Status);
+        Assert.Null(okEnd.Detail);
+        Assert.True(host.Events.IndexOf("EndTxLog:RefreshSubscription:Succeeded") < host.Events.IndexOf("TrimIfDeepSleep:True"));
+
+        // 3. SourceChanged -> OperationSupersededException + Superseded tx log
+        host.Reset();
+        mockFetch = (_, _, _, _) =>
+        {
+            Assert.True(store.TryUpdateSubscriptionMetadata(sub.Id, e => e.Url = "https://sub.example/v2"));
+            return Task.FromResult(MakeFetched("Stale-Source", "3.3.3.3"));
+        };
+        var srcEx = await Assert.ThrowsAsync<OperationSupersededException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal("Operation on lane 'subscription-refresh' was superseded by a newer request.", srcEx.Message);
+        var srcEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Superseded, srcEnd.Status);
+        Assert.Equal(srcEx.Message, srcEnd.Detail);
+
+        // 4. ContentSuperseded -> OperationSupersededException + Superseded tx log
+        host.Reset();
+        mockFetch = (_, _, _, _) =>
+        {
+            Assert.True(store.TryRestoreSubscriptionContent(sub.Id, MakeSub(sub.Id, "https://sub.example/v2", "Concurrent-Node", "4.4.4.4"), out _, out _));
+            return Task.FromResult(MakeFetched("Stale-Content", "5.5.5.5"));
+        };
+        var contentEx = await Assert.ThrowsAsync<OperationSupersededException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal("Operation on lane 'subscription-refresh' was superseded by a newer request.", contentEx.Message);
+        var contentEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Superseded, contentEnd.Status);
+        Assert.Equal(contentEx.Message, contentEnd.Detail);
+
+        // 5. Replaced -> KeyNotFoundException + FailedWithoutChange tx log
+        host.Reset();
+        mockFetch = (_, _, _, _) =>
+        {
+            Assert.True(store.RemoveSubscription(sub.Id));
+            store.SaveSubscription(MakeSub(sub.Id, "https://sub.example/v2", "Replaced-Node", "6.6.6.6"), true);
+            return Task.FromResult(MakeFetched("Stale-Replaced", "7.7.7.7"));
+        };
+        var replacedEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal("Subscription was deleted or replaced during update.", replacedEx.Message);
+        var replacedEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, replacedEnd.Status);
+        Assert.Equal(replacedEx.Message, replacedEnd.Detail);
+
+        // 6. Deleted -> KeyNotFoundException + FailedWithoutChange tx log
+        host.Reset();
+        mockFetch = (_, _, _, _) =>
+        {
+            Assert.True(store.RemoveSubscription(sub.Id));
+            return Task.FromResult(MakeFetched("Stale-Deleted", "8.8.8.8"));
+        };
+        var deletedEx = await Assert.ThrowsAsync<KeyNotFoundException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal("Subscription was deleted or replaced during update.", deletedEx.Message);
+        var deletedEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, deletedEnd.Status);
+        Assert.Equal(deletedEx.Message, deletedEnd.Detail);
+
+        // Re-create subscription for remaining tx-log outcome checks
+        store.SaveSubscription(MakeSub(sub.Id, "https://sub.example/v3", "Base-Node", "9.9.9.9"), true);
+
+        // 7. Cancelled -> OperationCanceledException + Cancelled tx log (not Superseded)
+        host.Reset();
+        using var callerCts = new CancellationTokenSource();
+        mockFetch = async (_, _, ct, _) =>
+        {
+            callerCts.Cancel();
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            return MakeFetched("Never-Node", "10.0.0.1");
+        };
+        var cancelEx = await Assert.ThrowsAsync<TaskCanceledException>(() => svc.RefreshSubscriptionAsync(sub.Id, callerCts.Token));
+        Assert.IsNotType<OperationSupersededException>(cancelEx);
+        var cancelEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.Cancelled, cancelEnd.Status);
+        Assert.Equal(cancelEx.Message, cancelEnd.Detail);
+
+        // 8. Generic exception -> FailedWithoutChange tx log
+        host.Reset();
+        mockFetch = (_, _, _, _) => Task.FromException<FetchedSubscriptionResult>(new InvalidOperationException("sub fetch boom"));
+        var failEx = await Assert.ThrowsAsync<InvalidOperationException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal("sub fetch boom", failEx.Message);
+        var failEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithoutChange, failEnd.Status);
+        Assert.Equal("sub fetch boom", failEnd.Detail);
+
+        // 9. OperationRecoveryException -> preserves ore.Status + EndTxLog before TrimIfDeepSleep
+        host.Reset();
+        runtime.CoreIntended = true;
+        mockFetch = (_, _, _, _) => Task.FromResult(MakeFetched("Apply-Fail-Node", "10.0.0.2"));
+        restartCore = _ => Task.FromException(new InvalidOperationException("apply boom"));
+        startCore = _ => Task.FromException(new InvalidOperationException("recovery boom"));
+        var recEx = await Assert.ThrowsAsync<OperationRecoveryException>(() => svc.RefreshSubscriptionAsync(sub.Id));
+        Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recEx.Status);
+        var recEnd = Assert.Single(host.Ends);
+        Assert.Equal(OperationResultStatus.FailedWithRecoveryRequired, recEnd.Status);
+        Assert.Equal(recEx.Message, recEnd.Detail);
+        Assert.True(host.Events.IndexOf("EndTxLog:RefreshSubscription:FailedWithRecoveryRequired") < host.Events.IndexOf("TrimIfDeepSleep:True"));
+    }
+
     public void Dispose()
     {
         try

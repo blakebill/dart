@@ -4883,10 +4883,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         using (var hookEntered = new ManualResetEventSlim(false))
         using (var allowPersist = new ManualResetEventSlim(false))
         {
+            var savePersistSignaled = false;
             store.BeforePersistIndexHookForTest = () =>
             {
                 hookEntered.Set();
-                allowPersist.Wait(TimeSpan.FromSeconds(5));
+                savePersistSignaled = allowPersist.Wait(TimeSpan.FromSeconds(5));
             };
             try
             {
@@ -4909,7 +4910,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
                 Assert.True(hookEntered.Wait(TimeSpan.FromSeconds(5)), "Writer did not reach BeforePersistIndexHookForTest.");
 
-                var sw = Stopwatch.StartNew();
                 var subs = store.ListSubscriptions();
                 var meta = store.GetSubscriptionMetadata("sub-1");
                 var activeId = store.ActiveSubId;
@@ -4917,9 +4917,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 var stamp = store.GetStateVersionStamp();
                 var desired = store.CaptureDesiredStateInputs();
                 var buildSnap = store.CaptureConfigBuildSnapshot();
-                sw.Stop();
 
-                Assert.True(sw.ElapsedMilliseconds < 250, $"Readers blocked during SaveSubscription persist ({sw.ElapsedMilliseconds} ms).");
                 Assert.Equal("Original Name", Assert.Single(subs).Name);
                 Assert.Equal("Original Name", meta?.Name);
                 Assert.Equal("sub-1", activeId);
@@ -4928,8 +4926,10 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 Assert.Equal("Original Name", desired.ActiveSubMetadata?.Name);
                 Assert.Equal("OrigNode", Assert.Single(buildSnap.ActiveSub!.Nodes).Name);
 
+                Assert.False(saveTask.IsCompleted);
                 allowPersist.Set();
                 await saveTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(savePersistSignaled, "SaveSubscription timed out waiting for allowPersist signal.");
             }
             finally
             {
@@ -4946,31 +4946,31 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         using (var hookEntered = new ManualResetEventSlim(false))
         using (var allowPersist = new ManualResetEventSlim(false))
         {
+            var updatePersistSignaled = false;
             store.BeforePersistIndexHookForTest = () =>
             {
                 hookEntered.Set();
-                allowPersist.Wait(TimeSpan.FromSeconds(5));
+                updatePersistSignaled = allowPersist.Wait(TimeSpan.FromSeconds(5));
             };
             try
             {
                 var updateTask = Task.Run(() => store.UpdateSettings(s => s.MixedPort = 7955));
                 Assert.True(hookEntered.Wait(TimeSpan.FromSeconds(5)), "UpdateSettings did not reach BeforePersistIndexHookForTest.");
 
-                var sw = Stopwatch.StartNew();
                 var settingsDuring = store.GetSettings();
                 var scalarPortDuring = store.CurrentMixedPort;
                 var stampDuring = store.GetStateVersionStamp();
                 var subsDuring = store.ListSubscriptions();
-                sw.Stop();
 
-                Assert.True(sw.ElapsedMilliseconds < 250, $"Readers blocked during UpdateSettings persist ({sw.ElapsedMilliseconds} ms).");
                 Assert.Equal(initialPort, settingsDuring.MixedPort);
                 Assert.Equal(initialPort, scalarPortDuring);
                 Assert.Equal(stampBeforeSettings, stampDuring);
                 Assert.Single(subsDuring);
 
+                Assert.False(updateTask.IsCompleted);
                 allowPersist.Set();
                 await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(updatePersistSignaled, "UpdateSettings timed out waiting for allowPersist signal.");
             }
             finally
             {

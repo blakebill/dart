@@ -174,19 +174,58 @@ internal static class UiSelfTestRunner {
                             Require(pv.HasInheritedAccentForegroundForTest, "Expected ProfilesView accent foreground");
                             pv.RefreshForTest(); var hashBeforeLocal = pv.LastCardsHashForTest;
                             ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
+                            var addedRemoteProbe = false;
                             try {
                                 pv.RefreshForTest();
                                 Require(pv.LastCardsHashForTest == hashBeforeLocal,
                                     "Expected local-tab ProfilesView refresh to skip remote subscription card sync");
                                 pv.SelectSubTabForTest("remote");
+                                var remoteCard0 = pv.GetRemoteCardForTest(0);
+                                var remoteRebuilds0 = pv.RemoteRebuildCountForTest;
+                                Require(remoteCard0 != null, "Expected rendered remote subscription card");
+                                ctrl.Store.SaveSubscription(new HydratedSubscription {
+                                    Id = "selftest-profile-2", Name = "SelfTest Profile 2", Format = "yaml",
+                                    NodeCount = 1, UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                    Nodes = [new ProxyNode { Name = "Probe-1", Type = "ss", Server = "127.0.0.1", Port = 8388, Cipher = "aes-256-gcm", Password = "p" }]
+                                }, makeActiveIfNone: false);
+                                addedRemoteProbe = true;
+                                pv.RefreshForTest();
+                                var remoteCard1 = pv.GetRemoteCardForTest(1);
+                                Require(pv.RemoteRebuildCountForTest == remoteRebuilds0
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(0), remoteCard0)
+                                    && remoteCard1 != null,
+                                    "Expected adding a second subscription to preserve existing card reference without full rebuild");
                                 var hashBeforeRemote = pv.LastCardsHashForTest;
+                                var remoteInPlace0 = pv.RemoteInPlaceUpdateCountForTest;
                                 ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = !e.UpdateViaProxy);
                                 pv.RefreshForTest();
-                                Require(pv.LastCardsHashForTest != hashBeforeRemote,
-                                    "Expected ProfilesView card cache hash to change when UpdateViaProxy toggles on remote tab");
+                                Require(pv.LastCardsHashForTest != hashBeforeRemote
+                                    && pv.RemoteRebuildCountForTest == remoteRebuilds0
+                                    && pv.RemoteInPlaceUpdateCountForTest == remoteInPlace0 + 1
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(0), remoteCard0)
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(1), remoteCard1),
+                                    "Expected UpdateViaProxy toggle to update only dirty remote card in place without full rebuild");
+                                var origActiveSub = ctrl.Store.ActiveSubId;
+                                var remoteInPlace1 = pv.RemoteInPlaceUpdateCountForTest;
+                                ctrl.Store.ActiveSubId = "selftest-profile-2";
+                                pv.RefreshForTest();
+                                Require(pv.RemoteRebuildCountForTest == remoteRebuilds0
+                                    && pv.RemoteInPlaceUpdateCountForTest == remoteInPlace1 + 2
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(0), remoteCard0)
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(1), remoteCard1),
+                                    "Expected active subscription switch to update only old and new active cards in place");
+                                ctrl.Store.ActiveSubId = origActiveSub;
+                                ctrl.Store.RemoveSubscription("selftest-profile-2");
+                                addedRemoteProbe = false;
+                                pv.RefreshForTest();
+                                Require(pv.RemoteRebuildCountForTest == remoteRebuilds0
+                                    && ReferenceEquals(pv.GetRemoteCardForTest(0), remoteCard0),
+                                    "Expected removing a subscription to preserve untouched card reference without full rebuild");
                             } finally {
+                                if (addedRemoteProbe) ctrl.Store.RemoveSubscription("selftest-profile-2");
                                 if (ctrl.Store.GetSubscriptionMetadata("selftest-profile")?.UpdateViaProxy == true)
                                     ctrl.Store.UpdateSubscriptionMetadata("selftest-profile", static e => e.UpdateViaProxy = false);
+                                if (ctrl.Store.ActiveSubId != "selftest-profile") ctrl.Store.ActiveSubId = "selftest-profile";
                                 pv.SelectSubTabForTest("local");
                                 pv.RefreshForTest();
                             }
@@ -196,7 +235,7 @@ internal static class UiSelfTestRunner {
                                 "Expected unchanged ProfilesView refresh to skip local node rebuild");
                             var origLang = ctrl.Store.CurrentLanguage;
                             var origDark = UiKit.IsDarkTheme;
-                            CustomNodeRecord? probeNode = null;
+                            CustomNodeRecord? probeNode = null, probeNode2 = null;
                             try {
                                 pv.SelectSubTabForTest("remote");
                                 var localRebuildsOnRemote = pv.LocalRebuildCountForTest;
@@ -212,19 +251,46 @@ internal static class UiSelfTestRunner {
                                     "Expected remote-tab refresh to skip local node loading and rebuild");
 
                                 pv.SelectSubTabForTest("local");
-                                var localRebuildsAfterMut = pv.LocalRebuildCountForTest;
-                                Require(localRebuildsAfterMut == localRebuildsOnRemote + 1,
-                                    "Expected custom node mutation to trigger local node rebuild on local tab");
+                                var localCard0 = pv.GetLocalCardForTest(0);
+                                var localRebuildsAfterAdd1 = pv.LocalRebuildCountForTest;
+                                Require(localCard0 != null, "Expected local node card after adding first custom node");
+
+                                probeNode2 = ctrl.Store.SaveCustomNode(new CustomNodeRecord {
+                                    Id = "selftest-local-node-2", Enabled = true,
+                                    Node = new ProxyNode {
+                                        Name = "SelfTest Local SS 2", Type = "ss", Server = "127.0.0.2", Port = 8388,
+                                        Cipher = "aes-256-gcm", Password = "selftest-password-2"
+                                    }
+                                });
+                                pv.RefreshForTest();
+                                var localCard1 = pv.GetLocalCardForTest(1);
+                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterAdd1
+                                    && ReferenceEquals(pv.GetLocalCardForTest(0), localCard0)
+                                    && localCard1 != null,
+                                    "Expected adding a second local node to preserve existing card reference without full rebuild");
+
+                                var localInPlace0 = pv.LocalInPlaceUpdateCountForTest;
+                                var shareChecks0 = pv.LocalShareLinkCheckCountForTest;
+                                probeNode.Enabled = false;
+                                ctrl.Store.SaveCustomNode(probeNode);
+                                pv.RefreshForTest();
+                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterAdd1
+                                    && pv.LocalInPlaceUpdateCountForTest == localInPlace0 + 1
+                                    && pv.LocalShareLinkCheckCountForTest == shareChecks0
+                                    && ReferenceEquals(pv.GetLocalCardForTest(0), localCard0)
+                                    && ReferenceEquals(pv.GetLocalCardForTest(1), localCard1),
+                                    "Expected toggling local node Enabled to update 1 card in place with 0 full rebuilds and 0 TryBuildShareLink calls");
 
                                 pv.RefreshForTest();
-                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterMut,
-                                    "Expected unchanged refresh after mutation to skip local node rebuild");
+                                Require(pv.LocalRebuildCountForTest == localRebuildsAfterAdd1
+                                    && pv.LocalInPlaceUpdateCountForTest == localInPlace0 + 1,
+                                    "Expected unchanged refresh after toggle to skip local node work");
 
                                 var altLang = origLang == "en" ? "zh" : "en";
                                 ctrl.Store.UpdateSettings(s => s.Language = altLang);
                                 pv.RefreshForTest();
                                 var localRebuildsAfterLang = pv.LocalRebuildCountForTest;
-                                Require(localRebuildsAfterLang == localRebuildsAfterMut + 1,
+                                Require(localRebuildsAfterLang == localRebuildsAfterAdd1 + 1,
                                     "Expected language change to trigger local node rebuild");
 
                                 UiKit.SyncThemePalette(!origDark);
@@ -235,6 +301,7 @@ internal static class UiSelfTestRunner {
                                 UiKit.SyncThemePalette(origDark);
                                 ctrl.Store.UpdateSettings(s => s.Language = origLang);
                                 if (probeNode != null) ctrl.Store.RemoveCustomNode(probeNode.Id);
+                                if (probeNode2 != null) ctrl.Store.RemoveCustomNode(probeNode2.Id);
                                 pv.SelectSubTabForTest("local");
                                 pv.RefreshForTest();
                             }

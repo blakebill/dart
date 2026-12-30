@@ -176,15 +176,26 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         var legacyStrVersions = UpdateService.ExtractJsDelivrVersions("""{"versions":["v1.1.0","v1.0.0"]}""");
         Assert.Equal(["v1.1.0", "v1.0.0"], legacyStrVersions);
 
-        var sid = UwpLoopbackService.DeriveSidFromFamilyName("Microsoft.WindowsStore_8wekyb3d8bbwe");
-        Assert.StartsWith("S-1-15-2-", sid);
+        var redactStore = new AppStore(Path.Combine(_tempDir, "redact-basic"));
+        redactStore.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "redact-node-1",
+            Enabled = true,
+            Node = new ProxyNode { Name = "R1", Type = "trojan", Server = "r1.example", Port = 443, Password = "myTopSecret99" }
+        });
+        using var redactCore = new CoreManager(redactStore);
+        using var redactApi = new ClashApiClient();
+        var redactToolbox = new ToolboxService(redactStore, redactCore, redactApi, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig())));
 
-        var rawLog = "Fetched https://user:pw@sub.airport.com/link?token=abcdef1234 with uuid 11111111-2222-3333-4444-555555555555 and secret=myTopSecret99";
-        var redacted = ToolboxService.RedactText(rawLog, ["myTopSecret99"]);
+        var rawLog = "Fetched https://user:pw@sub.airport.com/link?token=abcdef1234 with uuid 11111111-2222-3333-4444-555555555555 and secret=inlineSecret77 plus myTopSecret99";
+        var redacted = redactToolbox.RedactForExport(rawLog);
         Assert.DoesNotContain("myTopSecret99", redacted);
+        Assert.DoesNotContain("inlineSecret77", redacted);
+        Assert.DoesNotContain("user:pw", redacted);
         Assert.DoesNotContain("abcdef1234", redacted);
         Assert.DoesNotContain("11111111-2222-3333-4444-555555555555", redacted);
         Assert.Contains("<uuid>", redacted);
+        Assert.Contains("<redacted>", redacted);
     }
 
     [Fact]
@@ -710,20 +721,20 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     [Fact]
     public void UwpLoopback_NativeSidMarshallingAndQueryWorkWithoutChildProcesses()
     {
-        var derived = UwpLoopbackService.DeriveSidFromFamilyName("Microsoft.WindowsStore_8wekyb3d8bbwe");
+        const string sampleSid = "S-1-15-2-2551677095-2355568638-4209445997-2436930744-3692183382-387691378-1866284433";
         var parsed = UwpLoopbackService.ParseValidAppContainerSids([
-            "  " + derived + "  ",
-            derived.ToLowerInvariant(),
+            "  " + sampleSid + "  ",
+            sampleSid.ToLowerInvariant(),
             "S-1-5-18", // not an AppContainer SID
             "not-a-sid",
             "S-1-15-2-99999999999999999999999999999999" // sub-authority overflow
         ]);
 
         Assert.Single(parsed);
-        Assert.Equal(derived, parsed[0].Sid, ignoreCase: true);
+        Assert.Equal(sampleSid, parsed[0].Sid, ignoreCase: true);
 
         var roundTripped = new System.Security.Principal.SecurityIdentifier(parsed[0].BinarySid, 0);
-        Assert.Equal(derived, roundTripped.Value, ignoreCase: true);
+        Assert.Equal(sampleSid, roundTripped.Value, ignoreCase: true);
 
         // Live FirewallAPI NetworkIsolationGetAppContainerConfig read succeeds without spawning CheckNetIsolation.exe
         var currentExempt = UwpLoopbackService.QueryExemptSidsNative();
@@ -4253,7 +4264,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             var text = $"leaked value={secretValue} end";
             var redacted = toolbox.RedactForExport(text);
             Assert.DoesNotContain(secretValue, redacted);
-            Assert.Equal(ToolboxService.RedactText(text, toolbox.HarvestSecrets()), redacted);
+            var freshRedacted = new ToolboxService(store, core, api, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig()))).RedactForExport(text);
+            Assert.Equal(freshRedacted, redacted);
             Assert.Equal(prevBuilds + 1, toolbox.SecretMatcherBuildCountForTest);
             prevSecretVer = store.SecretMaterialVersion;
             prevBuilds = toolbox.SecretMatcherBuildCountForTest;
@@ -4316,7 +4328,15 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         const string combined =
             "a=refreshedSubPass02 b=updatedSubUrlSecret03 c=mainCfgYamlSecret04 " +
             "d=crsUpdatedSecret06 e=customNodePass07 f=batchNodePass08";
-        Assert.Equal(ToolboxService.RedactText(combined, toolbox.HarvestSecrets()), toolbox.RedactForExport(combined));
+        var combinedRedacted = toolbox.RedactForExport(combined);
+        var freshCombinedRedacted = new ToolboxService(store, core, api, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig()))).RedactForExport(combined);
+        Assert.Equal(freshCombinedRedacted, combinedRedacted);
+        Assert.DoesNotContain("refreshedSubPass02", combinedRedacted);
+        Assert.DoesNotContain("updatedSubUrlSecret03", combinedRedacted);
+        Assert.DoesNotContain("mainCfgYamlSecret04", combinedRedacted);
+        Assert.DoesNotContain("crsUpdatedSecret06", combinedRedacted);
+        Assert.DoesNotContain("customNodePass07", combinedRedacted);
+        Assert.DoesNotContain("batchNodePass08", combinedRedacted);
 
         // 9. RemoveCustomNode, RemoveCustomRuleSet, RemoveSubscription each increment SecretMaterialVersion
         Assert.True(store.RemoveCustomNode(cn.Id));

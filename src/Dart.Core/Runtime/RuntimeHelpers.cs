@@ -512,10 +512,6 @@ public static class ConnectionAnalytics {
             b.Count != a.Count ? b.Count.CompareTo(a.Count) : ScIc.Compare(a.Name, b.Name));
         return res;
     }
-    public static List<ConnectionGroupStat> Aggregate(
-        IEnumerable<ConnectionItem> activeRows, IEnumerable<ConnectionItem> closedRows,
-        bool includeClosed, string groupBy, string query, string netFilter, string routeFilter, string outboundFilter) =>
-        AggregateWithCounts(activeRows, closedRows, includeClosed, groupBy, query, netFilter, routeFilter, outboundFilter).Groups;
     public static (List<ConnectionGroupStat> Groups, int MatchedCount, int TcpCount, int UdpCount) AggregateWithCounts(
         IEnumerable<ConnectionItem> activeRows, IEnumerable<ConnectionItem> closedRows, bool includeClosed,
         string groupBy, string query, string netFilter, string routeFilter, string outboundFilter) {

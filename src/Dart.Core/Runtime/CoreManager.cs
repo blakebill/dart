@@ -236,20 +236,13 @@ public sealed partial class CoreManager : IDisposable {
             : new() { Name = FletchGeoDataFileName, Size = info.Length, UpdatedAt = mtime, Status = "corrupt" }];
     }
     private async Task<T> RunGeoCliAsync<T>(string bin, string sub, IReadOnlyList<string> args, int ms,
-        JsonTypeInfo<T> ti, CancellationToken ct, bool allowErrJson = false) {
+        JsonTypeInfo<T> ti, CancellationToken ct) {
         var (code, so, se) = await CA(RunFletchCliAsync(bin, args, ms, ct));
-        if (allowErrJson && HasText(so))
-            try { if (JsonSerializer.Deserialize(so, ti) is { } parsed) return parsed; } catch when (code != 0) { }
-        if (code != 0 || allowErrJson) {
+        if (code != 0) {
             var tail = (Blank(se) ? so : se) is var err && Blank(err) ? $" with exit code {code}." : $": {err}";
             throw new InvalidOperationException($"fletch geodata {sub} failed{tail}");
         }
         return JsonSerializer.Deserialize(so, ti) ?? throw new InvalidDataException($"fletch geodata {sub} returned empty JSON output.");
-    }
-    public Task<FletchGeodataInspectResult> InspectFletchGeoDataAsync(string? fgdPath = null, CancellationToken ct = default) {
-        var (bin, t) = (RequireFletch(), Blank(fgdPath) ? FletchGeoDataPath : GetFullPath(fgdPath));
-        if (!File.Exists(t)) throw new FileNotFoundException($"Fletch GeoData file not found: {t}", t);
-        return RunGeoCliAsync(bin, "inspect", ["geodata", "inspect", t], 15_000, Jc.Default.FletchGeodataInspectResult, ct, true);
     }
     public async Task<FletchGeodataInspectResult> UnpackFletchGeoDataOfflineAsync(
         string zstPath, string? outputPath = null, CancellationToken ct = default) {

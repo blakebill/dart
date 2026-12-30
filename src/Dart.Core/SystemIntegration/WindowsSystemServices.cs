@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
@@ -491,14 +490,6 @@ public sealed partial class UwpLoopbackService {
         } finally {
             _gate.Release();
         }
-    }
-
-    public static string DeriveSidFromFamilyName(string packageFamilyName) {
-        Span<byte> h = stackalloc byte[32];
-        SHA256.HashData(Encoding.Unicode.GetBytes(packageFamilyName.Trim().ToLowerInvariant()), h);
-        var parts = new uint[7];
-        for (var i = 0; i < 7; i++) parts[i] = BinaryPrimitives.ReadUInt32LittleEndian(h.Slice(i * 4, 4));
-        return "S-1-15-2-" + string.Join('-', parts);
     }
 
     public Task<List<UwpAppItem>> ListAppsAsync(bool force = false) => WithGateAsync(() => {

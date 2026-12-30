@@ -10,6 +10,7 @@ using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Runtime;
+using Dart.Core.Serialization;
 using Dart.Core.Smart;
 using Dart.Core.Storage;
 using Xunit;
@@ -850,7 +851,7 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.Equal(3, hdrGi);
         Assert.True(hdrHasAsn);
 
-        var inspect1 = await core.InspectFletchGeoDataAsync(ct: cts.Token);
+        var inspect1 = await RunInspectGeoDataAsync(fletchBin, core.FletchGeoDataPath, cts.Token);
         Assert.True(inspect1.Crc32Ok);
         Assert.Equal(3, inspect1.GeositeCategories);
         Assert.Equal(3, inspect1.GeoipCategories);
@@ -944,6 +945,30 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         var stderr = await p.StandardError.ReadToEndAsync(ct);
         await p.WaitForExitAsync(ct);
         Assert.True(p.ExitCode == 0, $"fletch geodata build-raw failed ({p.ExitCode}): {stderr} {stdout}");
+    }
+
+    private static async Task<FletchGeodataInspectResult> RunInspectGeoDataAsync(string exe, string fgdPath, CancellationToken ct)
+    {
+        using var p = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = exe,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            }
+        };
+        foreach (var a in new[] { "geodata", "inspect", fgdPath })
+            p.StartInfo.ArgumentList.Add(a);
+        p.Start();
+        var stdout = await p.StandardOutput.ReadToEndAsync(ct);
+        var stderr = await p.StandardError.ReadToEndAsync(ct);
+        await p.WaitForExitAsync(ct);
+        Assert.True(p.ExitCode == 0, $"fletch geodata inspect failed ({p.ExitCode}): {stderr} {stdout}");
+        return JsonSerializer.Deserialize(stdout, DartJsonContext.Default.FletchGeodataInspectResult)
+            ?? throw new InvalidDataException("fletch geodata inspect returned empty JSON output.");
     }
 
     private static string? ResolveBuiltFletchBinary()

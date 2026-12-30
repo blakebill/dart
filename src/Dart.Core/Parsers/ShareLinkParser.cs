@@ -28,8 +28,6 @@ public static class ShareLinkParser {
         return doc.RootElement.Clone();
     }
 
-    public static string Base64DecodeUtf8(string input) =>
-        TryBase64DecodeCore(input.AsSpan(), 0, false, false, out var dec) ? dec : throw new FormatException("Invalid Base64 string.");
     internal static bool TryDecodeCompactBase64(string text, int minLength, out string decoded, bool strictPadding = false) =>
         (decoded = "") != null && !string.IsNullOrWhiteSpace(text)
         && TryBase64DecodeCore(text.AsSpan().TrimStart('\uFEFF'), minLength, strictPadding, true, out decoded);

@@ -201,9 +201,26 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.Equal(20_000, rulesOut);
         Assert.Equal(500, linksOut);
 
-        // 5. ToolboxService.RedactText (1,500 secrets over 128 KB diagnostic log payload)
+        // 5. ToolboxService.RedactForExport (1,500 secrets over 128 KB diagnostic log payload)
         var secrets = new List<string>(1_500);
-        for (var i = 0; i < 1_500; i++) secrets.Add($"secretTokenValue_{i:D5}_xyz");
+        var secretNodes = new List<ProxyNode>(1_500);
+        for (var i = 0; i < 1_500; i++)
+        {
+            var sec = $"secretTokenValue_{i:D5}_xyz";
+            secrets.Add(sec);
+            secretNodes.Add(new ProxyNode { Name = $"Sec-{i}", Type = "trojan", Server = "bench.example", Port = 443, Password = sec });
+        }
+        var redactStore = new AppStore(Path.Combine(_tempDir, "bench-redact-store"));
+        redactStore.SaveSubscription(new HydratedSubscription
+        {
+            Id = "bench-redact-sub",
+            Name = "Bench Redact",
+            Format = "clash",
+            Nodes = secretNodes
+        }, makeActiveIfNone: true);
+        using var redactCore = new CoreManager(redactStore);
+        using var redactApi = new ClashApiClient();
+        var redactToolbox = new ToolboxService(redactStore, redactCore, redactApi, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig())));
         var logSb = new StringBuilder(140_000);
         for (var i = 0; i < 1_500; i++)
         {
@@ -216,7 +233,7 @@ public sealed class HotPathBenchmarkTests : IDisposable
         string redacted = "";
         results["SecretRedaction_1500Secrets_128KB"] = MeasureMedianMs(() =>
         {
-            redacted = ToolboxService.RedactText(logPayload, secrets);
+            redacted = redactToolbox.RedactForExport(logPayload);
         }, warmup: 1, runs: 5);
         Assert.DoesNotContain(secrets[0], redacted);
         Assert.Contains("<redacted>", redacted);

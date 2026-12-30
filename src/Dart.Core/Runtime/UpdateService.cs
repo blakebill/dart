@@ -53,9 +53,23 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
 
     internal static string GetFletchArch(Architecture arch) => arch == Architecture.Arm64 ? "arm64" : "amd64";
     internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(
-        Architecture arch, string cleanVersion, bool preferNoCore = false) => arch == Architecture.Arm64
-        ? (preferNoCore ? ("Dart-win-arm64-nocore-Setup.exe", "Dart-win-arm64-Setup.exe") : ("Dart-win-arm64-Setup.exe", null))
-        : (preferNoCore ? ("Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe") : ("Dart-win-x64-Setup.exe", "Dart-win-Setup.exe"));
+        Architecture arch, string cleanVersion, bool preferNoCore = false) {
+        var a = arch == Architecture.Arm64 ? "arm64" : "x64";
+        return preferNoCore
+            ? ($"Dart-Setup-win-{a}-nocore.exe", $"Dart-Setup-win-{a}.exe")
+            : ($"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-Setup.exe");
+    }
+    internal static string[] GetAppInstallerCandidates(
+        Architecture arch, string cleanVersion, bool preferNoCore = false) {
+        var a = arch == Architecture.Arm64 ? "arm64" : "x64";
+        return preferNoCore
+            ? arch == Architecture.Arm64
+                ? [$"Dart-Setup-win-{a}-nocore.exe", $"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-nocore-Setup.exe", $"Dart-win-{a}-Setup.exe"]
+                : [$"Dart-Setup-win-{a}-nocore.exe", $"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-nocore-Setup.exe", $"Dart-win-{a}-Setup.exe", "Dart-win-Setup.exe", $"Dart.Setup.{cleanVersion}.exe"]
+            : arch == Architecture.Arm64
+                ? [$"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-Setup.exe"]
+                : [$"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-Setup.exe", "Dart-win-Setup.exe", $"Dart.Setup.{cleanVersion}.exe"];
+    }
     private static string FletchArch => GetFletchArch(RuntimeInformation.OSArchitecture);
     private static string? NewerTag(string? latest, string? current) =>
         HasText(latest) && HasText(current) && AppConstants.CompareVersionTags(latest, current) > 0
@@ -94,21 +108,21 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         var (tag, rel) = await CA(ResolveLatestReleaseAsync(GitHubRepo, proxyPort, ct));
         var clean = tag.TrimStart('v');
         var arch = RuntimeInformation.OSArchitecture;
-        var (vName, legName) = GetAppInstallerAssetNames(arch, clean, preferNoCore);
-        var oldName = arch == Architecture.Arm64 ? null : $"Dart.Setup.{clean}.exe";
+        var candidates = GetAppInstallerCandidates(arch, clean, preferNoCore);
         string? url = null, sha = null;
         long? size = null;
         if (rel?.Assets != null) {
-            var exe = rel.Assets.FirstOrDefault(a => EqIc(a.Name, vName))
-                ?? (legName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, legName)) : null)
-                ?? (oldName != null ? rel.Assets.FirstOrDefault(a => EqIc(a.Name, oldName)) : null);
+            GitHubAssetDto? exe = null;
+            foreach (var nm in candidates)
+                if ((exe = rel.Assets.FirstOrDefault(a => EqIc(a.Name, nm))) != null) break;
             if (exe != null) (url, size) = (exe.BrowserDownloadUrl, exe.Size);
-            sha = await CA(ResolveShaAsync(rel.Assets, exe, exe?.Name ?? vName, proxyPort, ct, legName ?? oldName));
+            sha = await CA(ResolveShaAsync(rel.Assets, exe, exe?.Name ?? candidates[0], proxyPort, ct,
+                candidates.Length > 1 ? candidates[1] : null));
         } else await CA(TryAsync(async () => {
             var bUrl = $"https://github.com/{GitHubRepo}/releases/download/v{clean}";
             var sums = await CA(DownloadStringAsync($"{bUrl}/SHA256SUMS.txt", proxyPort, ct));
-            foreach (var nm in (ReadOnlySpan<string>)[vName, legName ?? "", oldName ?? ""])
-                if (nm.Length > 0 && ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
+            foreach (var nm in candidates)
+                if (ExtractChecksum(sums, nm) is { } s) { (sha, url) = (s, $"{bUrl}/{nm}"); break; }
         }));
         return MakeInfo(AppConstants.CompareVersionTags(clean, AppVersion) > 0, AppVersion, clean, url, sha, size, rel?.HtmlUrl, GitHubRepo);
     }
@@ -117,8 +131,8 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         if (string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion) || string.IsNullOrEmpty(info.Sha256))
             throw new InvalidOperationException(string.IsNullOrEmpty(info.DownloadUrl) || string.IsNullOrEmpty(info.LatestVersion)
                 ? "No installer download URL available." : "Release installer has no trusted SHA-256 digest.");
-        var archSfx = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? ".arm64" : ".x64";
-        var dest = Combine(GetTempPath(), $"Dart.Setup.{info.LatestVersion}{archSfx}.exe");
+        var archTag = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? "arm64" : "x64";
+        var dest = Combine(GetTempPath(), $"Dart-Setup-win-{archTag}-{info.LatestVersion}.exe");
         var part = Fu.UniqueSibling(dest, "part");
         try {
             await CA(DownloadFileAsync(info.DownloadUrl, part, proxyPort, progress, ct));

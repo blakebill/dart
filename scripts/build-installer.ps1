@@ -647,6 +647,11 @@ try {
                 if (Test-Path $extraPath) { Remove-Item -Force $extraPath }
             }
 
+            $rawSetupPath = Join-Path $vpkOutDir "Dart-$Channel-Setup.exe"
+            if (Test-Path $rawSetupPath) {
+                Move-Item -Path $rawSetupPath -Destination (Join-Path $vpkOutDir "Dart-Setup-$Channel.exe") -Force
+            }
+
             foreach ($outFile in (Get-ChildItem -Path $vpkOutDir -File)) {
                 Move-Item -Path $outFile.FullName -Destination (Join-Path $ReleaseDir $outFile.Name) -Force
             }
@@ -660,7 +665,7 @@ try {
     [void](Invoke-AuthenticodeSign -TargetPath $publishedDartExe -Label "Dart.exe")
     $publishedCliExe = Join-Path $PublishDir "dartctl.exe"
     [void](Invoke-AuthenticodeSign -TargetPath $publishedCliExe -Label "dartctl.exe")
-    $portableNoCoreZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid-nocore.zip"
+    $portableNoCoreZip = Join-Path $ReleaseDir "Dart-Portable-$rid-nocore.zip"
     New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
     if (-not $PortableOnly) {
         Invoke-VelopackChannelPack -Channel $velopackNoCoreChannel -Label "no-core"
@@ -727,7 +732,7 @@ try {
 
     # 4c. Full portable archive & bundled Velopack installer
     if (-not $NoBundleCore) {
-        $portableZip = Join-Path $ReleaseDir "Dart.Portable.$Version.$rid.zip"
+        $portableZip = Join-Path $ReleaseDir "Dart-Portable-$rid.zip"
         Copy-Item -Path $portableNoCoreZip -Destination $portableZip -Force
         Add-DirectoryToZipArchive -ZipPath $portableZip -BaseDir $PublishDir -SubDir (Join-Path $PublishDir "bin")
         if (-not $PortableOnly) {
@@ -735,9 +740,9 @@ try {
         }
     }
 
-    # Sign generated Velopack Setup.exe installers before SHA256SUMS.txt generation
+    # Sign generated Velopack Dart-Setup-*.exe installers before SHA256SUMS.txt generation
     if ((-not $PortableOnly) -and $signingEnabled) {
-        foreach ($setupExe in (Get-ChildItem -Path $ReleaseDir -Filter "*Setup.exe" -File -ErrorAction SilentlyContinue)) {
+        foreach ($setupExe in (Get-ChildItem -Path $ReleaseDir -Filter "Dart-Setup-*.exe" -File -ErrorAction SilentlyContinue)) {
             [void](Invoke-AuthenticodeSign -TargetPath $setupExe.FullName -Label $setupExe.Name)
         }
     }

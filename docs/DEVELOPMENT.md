@@ -9,7 +9,7 @@ This guide covers environment setup, building, debugging, testing, packaging, an
 | Windows | Windows 10 (19041+) or Windows 11 (`x64` / `ARM64`) | Required for WinUI 3 / Windows App SDK & Win32 P/Invoke |
 | .NET SDK | `.NET 11` (`11.0.100+`, pinned in `global.json` with `rollForward: latestFeature`) | Compiling `Dart.Core`, `Dart.App`, and `Dart.Tests` |
 | PowerShell 7 | PowerShell 7.0+ (`pwsh`) | Required by `#Requires -Version 7.0` across all `scripts/*.ps1` |
-| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-win-x64-Setup.exe`, `Dart-win-x64-nocore-Setup.exe`, `.nupkg`, `releases.win-x64*.json`) |
+| Velopack CLI (`vpk`) | Pinned in `dotnet-tools.json` (`1.2.161`, restored via `dotnet tool restore`) | Installer & delta patch packaging (`Dart-Setup-win-x64.exe`, `Dart-Setup-win-x64-nocore.exe`, `.nupkg`, `releases.win-x64*.json`) |
 | VS 2022/2026 C++ Build Tools | MSVC `link.exe` + Windows SDK | Required for default NativeAOT release publishing (`-p:EnableNativeAot=true`; optional when using `-CoreClr`) |
 
 Core NuGet dependencies (managed in project files and monitored by `.github/dependabot.yml`):
@@ -21,7 +21,7 @@ Core NuGet dependencies (managed in project files and monitored by `.github/depe
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (3.2.2), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (3.5.0), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
@@ -124,16 +124,16 @@ Test suites in `tests/Dart.Tests/`:
 ./scripts/build-installer.ps1 -CoreClr
 
 # Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch (run in PowerShell 7 / pwsh)
-./scripts/build-installer.ps1 -Version 3.2.2 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
+./scripts/build-installer.ps1 -Version 3.5.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
 ```
 
 Outputs generated in `release/` (ignored by Git):
-- `Dart-win-x64-Setup.exe` / `Dart-win-arm64-Setup.exe` *(Velopack wizard-free installers for `win-x64` / `win-arm64` channels with bundled Fletch & GeoData)*
-- `Dart-win-x64-nocore-Setup.exe` / `Dart-win-arm64-nocore-Setup.exe` *(Velopack wizard-free installers for `win-x64-nocore` / `win-arm64-nocore` channels without pre-bundled core/GeoData)*
+- `Dart-Setup-win-x64.exe` / `Dart-Setup-win-arm64.exe` *(Velopack wizard-free installers for `win-x64` / `win-arm64` channels with bundled Fletch & GeoData)*
+- `Dart-Setup-win-x64-nocore.exe` / `Dart-Setup-win-arm64-nocore.exe` *(Velopack wizard-free installers for `win-x64-nocore` / `win-arm64-nocore` channels without pre-bundled core/GeoData)*
 - `Dart-<version>-win-x64-full.nupkg`, `Dart-<version>-win-x64-nocore-full.nupkg`, `Dart-<version>-win-arm64-full.nupkg`, `Dart-<version>-win-arm64-nocore-full.nupkg` and matching `-delta.nupkg` *(when a prior Velopack release exists on GitHub)*
 - `releases.win-x64.json` / `RELEASES-win-x64`, `releases.win-x64-nocore.json` / `RELEASES-win-x64-nocore`, `releases.win-arm64.json` / `RELEASES-win-arm64`, and `releases.win-arm64-nocore.json` / `RELEASES-win-arm64-nocore` *(Velopack update feed metadata)*
-- `Dart.Portable.<version>.win-x64.zip` / `Dart.Portable.<version>.win-arm64.zip` *(self-contained portable archives with bundled Fletch & GeoData)*
-- `Dart.Portable.<version>.win-x64-nocore.zip` / `Dart.Portable.<version>.win-arm64-nocore.zip` *(self-contained portable archives without pre-bundled core/GeoData)*
+- `Dart-Portable-win-x64.zip` / `Dart-Portable-win-arm64.zip` *(self-contained portable archives with bundled Fletch & GeoData)*
+- `Dart-Portable-win-x64-nocore.zip` / `Dart-Portable-win-arm64-nocore.zip` *(self-contained portable archives without pre-bundled core/GeoData)*
 - `sbom.win-x64.cdx.json` / `sbom.win-arm64.cdx.json` *(CycloneDX 1.5 SBOMs generated from `bin/manifest.json`)*
 - `SHA256SUMS.txt` *(unified checksum list covering all published architectures in GitHub Releases)*
 

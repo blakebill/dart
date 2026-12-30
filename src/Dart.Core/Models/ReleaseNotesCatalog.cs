@@ -44,9 +44,8 @@ public static class ReleaseNotesCatalog {
                  "Faster, non-blocking network checks & exports: running network diagnostics or exporting redacted " +
                  "logs and diagnostic bundles runs checks in parallel in the background without freezing the window, " +
                  "and stops promptly if you cancel."),
-                ("内核与规则库来源校验更严格：构建和校验流程强制核对官方发布签名，防止残缺或异常文件混入。",
-                 "Stricter official core verification: build and verification flows now require official release " +
-                 "provenance checks so incomplete or untrusted binaries are rejected automatically."))),
+                ("安装包命名更统一，内核来源校验更严格：下载页面的安装版与便携版统一按「Dart-Setup / Dart-Portable」清晰归类，一眼找对版本；构建与校验也强制核对官方发布签名，日常升级更安心。",
+                 "Unified package names & stricter official core checks: installers and portable archives now follow a clean Dart-Setup / Dart-Portable naming layout so the right download is easy to spot, while build and update flows enforce official provenance verification."))),
         Entry("3.4.0",
             "新增二维码扫码导入与生成、全局及单配置覆写、编辑器彩色高亮与一键排版，托盘就能快选节点，超多节点秒开不卡顿。",
             "Import or share via QR codes, customize profiles with overrides, edit YAML with color highlighting " +

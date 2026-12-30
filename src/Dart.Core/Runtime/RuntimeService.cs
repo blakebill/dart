@@ -530,7 +530,7 @@ public sealed class RuntimeService {
         try {
             Interlocked.Increment(ref _hotReloadCallCount);
             if (_core.IsRunningViaHelper) {
-                Fu.WriteTextAtomic(_core.ConfigYamlPath, built.Yaml);
+                await CA(Fu.WriteTextAtomicAsync(_core.ConfigYamlPath, built.Yaml, flushToDisk: false, ct));
             }
             var reloaded = false;
             try {
@@ -558,7 +558,7 @@ public sealed class RuntimeService {
                 return (false, null);
             }
             if (!reloaded || !IsSameRunningGeneration(gen)) return (false, null);
-            if (!_core.IsRunningViaHelper) Try(() => Fu.WriteTextAtomic(_core.ConfigYamlPath, built.Yaml));
+            if (!_core.IsRunningViaHelper) await CA(TryAsync(() => Fu.WriteTextAtomicAsync(_core.ConfigYamlPath, built.Yaml, flushToDisk: false, ct)));
             _hooks.ResetLiveCaches?.Invoke();
             _fallbackDirty = false;
             if (closeConns) await CA(TryAsync(() => _api.CloseAllConnectionsAsync(ct)));

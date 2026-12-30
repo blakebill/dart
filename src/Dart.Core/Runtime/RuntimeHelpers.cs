@@ -48,8 +48,8 @@ public enum OperationResultStatus { Succeeded, FailedWithoutChange, FailedAndRol
 internal sealed record DeferredRefreshMutation(
     bool AffectsRuntime,
     Func<bool> TryRollback,
-    Action? OnApplied = null,
-    Action? OnCommittedWithoutReload = null);
+    Func<Task>? OnApplied = null,
+    Func<Task>? OnCommittedWithoutReload = null);
 
 public static class TransactionIdGenerator {
     private static long _next;

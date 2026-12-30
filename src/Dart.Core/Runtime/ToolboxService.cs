@@ -691,7 +691,7 @@ public sealed partial class ToolboxService(
                     ("generatedProxyDefinitionsIncluded", false)));
             });
         }
-        Fu.WriteBytesAtomic(destinationPath, ms.ToArray()); return destinationPath;
+        await CA(Fu.WriteBytesAtomicAsync(destinationPath, ms.GetBuffer().AsMemory(0, (int)ms.Length), flushToDisk: false, ct)); return destinationPath;
     }
     public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
     public async Task<string> RedactForExportAsync(string? text, CancellationToken ct = default) =>

@@ -370,7 +370,8 @@ public sealed partial class DartController {
             if (committed.Count == 0) return;
 
             if (!ActiveOrIntended) {
-                foreach (var m in committed) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                foreach (var m in committed)
+                    if ((m.OnCommittedWithoutReload ?? m.OnApplied) is { } cb) await CA(TryAsync(cb));
                 MarkSavedPendingStartIfStopped();
                 RaiseStateChanged();
                 return;
@@ -384,24 +385,30 @@ public sealed partial class DartController {
             }
 
             if (runtimeMutations.Count == 0) {
-                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                foreach (var m in nonRuntimeMutations)
+                    if ((m.OnCommittedWithoutReload ?? m.OnApplied) is { } cb) await CA(TryAsync(cb));
                 RaiseStateChanged();
                 return;
             }
 
             try {
                 await CA(RestartCoreIfRunningAsync(ct));
-                foreach (var m in runtimeMutations) Try(() => m.OnApplied?.Invoke());
-                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                foreach (var m in runtimeMutations)
+                    if (m.OnApplied is { } cb) await CA(TryAsync(cb));
+                foreach (var m in nonRuntimeMutations)
+                    if ((m.OnCommittedWithoutReload ?? m.OnApplied) is { } cb) await CA(TryAsync(cb));
                 RaiseStateChanged();
             } catch (OperationSupersededException) {
-                foreach (var m in runtimeMutations) Try(() => m.OnApplied?.Invoke());
-                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                foreach (var m in runtimeMutations)
+                    if (m.OnApplied is { } cb) await CA(TryAsync(cb));
+                foreach (var m in nonRuntimeMutations)
+                    if ((m.OnCommittedWithoutReload ?? m.OnApplied) is { } cb) await CA(TryAsync(cb));
                 RaiseStateChanged();
             } catch (OperationCanceledException) when (_runtime.ShuttingDown || ct.IsCancellationRequested) {
                 throw;
             } catch (Exception primaryEx) {
-                foreach (var m in nonRuntimeMutations) Try(() => (m.OnCommittedWithoutReload ?? m.OnApplied)?.Invoke());
+                foreach (var m in nonRuntimeMutations)
+                    if ((m.OnCommittedWithoutReload ?? m.OnApplied) is { } cb) await CA(TryAsync(cb));
                 var anyRolledBack = false;
                 foreach (var m in runtimeMutations) {
                     if (Try(m.TryRollback, false)) anyRolledBack = true;

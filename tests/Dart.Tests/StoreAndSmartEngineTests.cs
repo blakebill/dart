@@ -5663,6 +5663,157 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task FileUtils_WriteAtomicAsync_StreamsUtf8_SupportsFlushFlag_AndReplaceFileAsyncRetriesWithoutBlocking()
+    {
+        var dir = Path.Combine(_tempDir, "fileutils-async-atomic");
+        Directory.CreateDirectory(dir);
+
+        // 1. Streamed UTF-8 round-trip with multi-byte CJK, emoji surrogate pairs, empty string, and >128 KiB payload
+        var sb = new StringBuilder(220_000);
+        for (var i = 0; i < 3000; i++)
+        {
+            sb.Append("🇭🇰 香港-Node-").Append(i).Append(" 🚀 proxy=vless://example.com:443\n");
+        }
+        var largeUtf8 = sb.ToString();
+
+        var syncPath = Path.Combine(dir, "sync.yaml");
+        var asyncPath = Path.Combine(dir, "async.yaml");
+        var emptyPath = Path.Combine(dir, "empty.yaml");
+
+        FileUtils.WriteTextAtomic(syncPath, largeUtf8, flushToDisk: false);
+        await FileUtils.WriteTextAtomicAsync(asyncPath, largeUtf8, flushToDisk: false);
+        await FileUtils.WriteTextAtomicAsync(emptyPath, "", flushToDisk: true);
+
+        Assert.Equal(largeUtf8, await File.ReadAllTextAsync(syncPath, Encoding.UTF8));
+        Assert.Equal(largeUtf8, await File.ReadAllTextAsync(asyncPath, Encoding.UTF8));
+        Assert.Equal("", await File.ReadAllTextAsync(emptyPath, Encoding.UTF8));
+        Assert.DoesNotContain(Directory.GetFiles(dir), static f => f.Contains(".tmp-", StringComparison.Ordinal));
+
+        // 2. WriteBytesAtomicAsync and WriteStreamAtomicAsync
+        var bytesPath = Path.Combine(dir, "payload.bin");
+        var payload = Encoding.UTF8.GetBytes("atomic-bytes-payload-12345");
+        await FileUtils.WriteBytesAtomicAsync(bytesPath, payload, flushToDisk: false);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(bytesPath));
+
+        var streamPath = Path.Combine(dir, "stream.bin");
+        await FileUtils.WriteStreamAtomicAsync(streamPath, async (s, ct) =>
+        {
+            await s.WriteAsync(payload, ct);
+        }, flushToDisk: true);
+        Assert.Equal(payload, await File.ReadAllBytesAsync(streamPath));
+
+        // 3. ReplaceFileCoreAsync retries transient IOException/UnauthorizedAccessException without blocking caller thread
+        var srcPath = Path.Combine(dir, "move-src.txt");
+        var dstPath = Path.Combine(dir, "move-dst.txt");
+        await File.WriteAllTextAsync(srcPath, "moved-content");
+
+        var attempts = 0;
+        var sw = Stopwatch.StartNew();
+        var moveTask = FileUtils.ReplaceFileCoreAsync(srcPath, dstPath, (s, d) =>
+        {
+            var n = Interlocked.Increment(ref attempts);
+            if (n == 1)
+            {
+                throw new IOException("Simulated antivirus lock");
+            }
+            if (n == 2)
+            {
+                throw new UnauthorizedAccessException("Simulated transient sharing violation");
+            }
+            File.Move(s, d, overwrite: true);
+        });
+        // Returned before retry delays (30ms + 60ms = 90ms) elapsed -> non-blocking async Task.Delay
+        Assert.False(moveTask.IsCompleted);
+        await moveTask;
+        sw.Stop();
+        Assert.Equal(3, attempts);
+        Assert.Equal("moved-content", await File.ReadAllTextAsync(dstPath));
+        Assert.True(sw.ElapsedMilliseconds >= 60, $"Expected exponential backoff delay, got {sw.ElapsedMilliseconds}ms");
+
+        // 4. ReplaceFileCoreAsync respects CancellationToken during backoff
+        var cancelSrc = Path.Combine(dir, "cancel-src.txt");
+        var cancelDst = Path.Combine(dir, "cancel-dst.txt");
+        await File.WriteAllTextAsync(cancelSrc, "cancel-content");
+        using var cts = new CancellationTokenSource(20);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await FileUtils.ReplaceFileCoreAsync(cancelSrc, cancelDst, (_, _) => throw new IOException("Always locked"), cts.Token));
+    }
+
+    [Fact]
+    public async Task ProfileHistoryStore_SaveAndSaveAsync_CompressOutsideGate_AllowConcurrentLoadAndRemove()
+    {
+        var dir = Path.Combine(_tempDir, "history-narrow-lock");
+        var history = new ProfileHistoryStore(dir);
+
+        static HydratedSubscription MakeSub(string id, string nodeName) => new()
+        {
+            Id = id,
+            Name = $"Sub {id}",
+            Nodes = [new ProxyNode { Name = nodeName, Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw" }],
+            Raw = $"raw-{id}-{new string('x', 4096)}"
+        };
+
+        await history.SaveAsync(MakeSub("profile-b", "Node-B"));
+        await history.SaveAsync(MakeSub("profile-c", "Node-C"));
+
+        // Verify SaveAsync executes compression outside _gate so Load(B) and Remove(C) do not block
+        var compressEntered = new ManualResetEventSlim(false);
+        var releaseCompress = new ManualResetEventSlim(false);
+        history.DuringCompressForTest = id =>
+        {
+            if (id == "profile-a")
+            {
+                compressEntered.Set();
+                releaseCompress.Wait(TimeSpan.FromSeconds(10));
+            }
+        };
+
+        var saveAsyncTask = Task.Run(() => history.SaveAsync(MakeSub("profile-a", "Node-A")));
+        try
+        {
+            Assert.True(compressEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var loadedB = await Task.Run(() => history.Load("profile-b")).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.NotNull(loadedB);
+            Assert.Equal("profile-b", loadedB!.Id);
+
+            await Task.Run(() => history.Remove("profile-c")).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(history.Has("profile-c"));
+        }
+        finally
+        {
+            releaseCompress.Set();
+            await saveAsyncTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.True(history.Has("profile-a"));
+        Assert.Equal("profile-a", history.Load("profile-a")?.Id);
+
+        // Verify synchronous Save also executes compression outside _gate
+        await history.SaveAsync(MakeSub("profile-d", "Node-D"));
+        compressEntered.Reset();
+        releaseCompress.Reset();
+        var saveSyncTask = Task.Run(() => history.Save(MakeSub("profile-a", "Node-A-Sync")));
+        try
+        {
+            Assert.True(compressEntered.Wait(TimeSpan.FromSeconds(5)));
+
+            var loadedB2 = await Task.Run(() => history.Load("profile-b")).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.NotNull(loadedB2);
+            await Task.Run(() => history.Remove("profile-d")).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(history.Has("profile-d"));
+        }
+        finally
+        {
+            releaseCompress.Set();
+            history.DuringCompressForTest = null;
+            await saveSyncTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal("Node-A-Sync", Assert.Single(history.Load("profile-a")!.Nodes).Name);
+    }
+
     public void Dispose()
     {
         try

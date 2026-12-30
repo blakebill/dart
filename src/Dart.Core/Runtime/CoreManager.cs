@@ -255,7 +255,9 @@ public sealed partial class CoreManager : IDisposable {
             Jc.Default.FletchGeodataInspectResult, ct));
         return res.Crc32Ok ? res : throw new InvalidDataException("Unpacked fletch.fgd failed CRC32 integrity verification.");
     }
+    internal Func<string, CancellationToken, Task<(bool Ok, string Output)>>? ValidateConfigYamlOverrideForTest { get; set; }
     public async Task<(bool Ok, string Output)> ValidateConfigYamlAsync(string yamlContent, CancellationToken ct = default) {
+        if (ValidateConfigYamlOverrideForTest is { } ov) return await CA(ov(yamlContent, ct));
         var bin = ResolveBinaryPath(); if (bin == null || !File.Exists(bin)) return (false, "Fletch core binary is not installed.");
         EnsureAndCheckGeoData(); var tmp = Fu.UniqueSibling(ConfigYamlPath, "check") + ".yaml";
         try {

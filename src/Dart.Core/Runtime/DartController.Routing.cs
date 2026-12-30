@@ -42,54 +42,77 @@ public sealed partial class DartController {
         Nodes = [new ProxyNode { Name = "validate-node", Type = "socks5", Server = "127.0.0.1", Port = 1080 }]
     };
 
+    private static void ValidateSettingsCandidateOrThrow(AppSettings candidate) {
+        try { AppStore.ValidateSettingsCandidate(candidate); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+    }
+
+    private void EnsureSafeServiceConfigYaml(string yaml, string enPrefix, string zhPrefix) {
+        if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(yaml, out _, out var svcErr))
+            throw new InvalidDataException(Msg($"{enPrefix}: {svcErr}", $"{zhPrefix}：{svcErr}"));
+    }
+
+    private async Task ValidateCandidateWithCoreAsync(string candidateYaml, CancellationToken opCt) {
+        if (Core.ResolveBinaryPath() == null) return;
+        var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
+        if (ok) return;
+        var det = HasText(output) ? output.Trim() : Msg("Core rejected configuration.", "内核拒绝了该配置。");
+        throw new InvalidDataException(Msg(
+            $"Core configuration validation failed: {det}",
+            $"内核配置校验失败：{det}"));
+    }
+
+    private async Task<(PreparedKernelApply? Prep, string Yaml)> BuildCandidateYamlForSettingsAsync(
+        AppSettings candSettings, CancellationToken opCt, bool validateWithCore = false,
+        System.Text.Json.JsonDocument? preParsedGlobalMergeDoc = null, bool strictReferenceValidation = false) {
+        if (GetEffectiveActiveProfileId() != null) {
+            var prep = await CA(BuildPreparedApplyAsync(
+                null, candSettings, validateWithCore: validateWithCore, isPreCommitCandidate: true, ct: opCt,
+                preParsedGlobalMergeDoc: preParsedGlobalMergeDoc, strictReferenceValidation: strictReferenceValidation));
+            return (prep, prep.Built.Yaml);
+        }
+        var yaml = _activation.BuildConfigCore(
+            CreateSyntheticMainConfigValidationProfile(), candSettings, null, [], [],
+            preParsedGlobalMergeDoc: preParsedGlobalMergeDoc, strictReferenceValidation: strictReferenceValidation).Yaml;
+        return (null, yaml);
+    }
+
+    private Task ResetSettingsYamlFieldAsync(
+        Func<AppSettings, string?> readField, Action<AppSettings> clearField,
+        Func<AppSettings, AppSettings, PreparedKernelApply?, CancellationToken, Task> commitAsync,
+        CancellationToken ct) => RunLifecycleAsync(async opCt => {
+            var prevS = Cfg;
+            if (Blank(readField(prevS))) return;
+            var candSettings = prevS.Clone();
+            clearField(candSettings);
+            if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
+            PreparedKernelApply? prepCand = ActiveOrIntended && GetEffectiveActiveProfileId() != null
+                ? await CA(BuildPreparedApplyAsync(null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt))
+                : null;
+            await CA(commitAsync(prevS, candSettings, prepCand, opCt));
+        }, ct);
+
     public Task SaveMainConfigYamlAsync(string rawYaml, CancellationToken ct = default) {
         var preCheck = Cfg.Clone();
         Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, preCheck, IsEn);
-        try { AppStore.ValidateSettingsCandidate(preCheck); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+        ValidateSettingsCandidateOrThrow(preCheck);
         return RunLifecycleAsync(async opCt => {
             var prevS = Cfg;
             var candSettings = prevS.Clone();
             Ccb.ValidateAndApplyMainConfigToSettings(rawYaml, candSettings, IsEn);
-            try { AppStore.ValidateSettingsCandidate(candSettings); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+            ValidateSettingsCandidateOrThrow(candSettings);
             if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
-            PreparedKernelApply? prepCand = null;
-            string candidateYaml;
-            if (GetEffectiveActiveProfileId() != null) {
-                prepCand = await CA(BuildPreparedApplyAsync(
-                    null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt));
-                candidateYaml = prepCand.Built.Yaml;
-            } else {
-                candidateYaml = _activation.BuildConfigCore(
-                    CreateSyntheticMainConfigValidationProfile(), candSettings, null, [], []).Yaml;
-            }
-            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(candidateYaml, out _, out var svcErr))
-                throw new InvalidDataException(Msg(
-                    $"Main configuration safety check failed: {svcErr}",
-                    $"主配置安全校验失败：{svcErr}"));
-            if (Core.ResolveBinaryPath() != null) {
-                var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
-                if (!ok) {
-                    var det = HasText(output) ? output.Trim() : Msg("Core rejected configuration.", "内核拒绝了该配置。");
-                    throw new InvalidDataException(Msg(
-                        $"Core configuration validation failed: {det}",
-                        $"内核配置校验失败：{det}"));
-                }
-            }
+            var (prepCand, candidateYaml) = await CA(BuildCandidateYamlForSettingsAsync(candSettings, opCt));
+            EnsureSafeServiceConfigYaml(candidateYaml, "Main configuration safety check failed", "主配置安全校验失败");
+            await CA(ValidateCandidateWithCoreAsync(candidateYaml, opCt));
             await CA(CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: true, opCt));
         }, ct);
     }
 
-    public Task ResetMainConfigYamlAsync(CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
-        var prevS = Cfg;
-        if (Blank(prevS.MainConfigYaml)) return;
-        var candSettings = prevS.Clone();
-        candSettings.MainConfigYaml = null;
-        if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
-        PreparedKernelApply? prepCand = ActiveOrIntended && GetEffectiveActiveProfileId() != null
-            ? await CA(BuildPreparedApplyAsync(null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt))
-            : null;
-        await CA(CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: false, opCt));
-    }, ct);
+    public Task ResetMainConfigYamlAsync(CancellationToken ct = default) => ResetSettingsYamlFieldAsync(
+        static s => s.MainConfigYaml, static s => s.MainConfigYaml = null,
+        (prevS, candSettings, prepCand, opCt) =>
+            CommitAndApplyMainConfigUnlockedAsync(prevS, candSettings, prepCand, copyAllMainFields: false, opCt),
+        ct);
 
     public bool HasGlobalProfileMerge => HasText(Cfg.GlobalProfileMergeYaml);
 
@@ -106,82 +129,34 @@ public sealed partial class DartController {
         using var globalDoc = preParsedGlobalDoc;
         var preCheck = Cfg.Clone();
         preCheck.GlobalProfileMergeYaml = normalized;
-        try { AppStore.ValidateSettingsCandidate(preCheck); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+        ValidateSettingsCandidateOrThrow(preCheck);
         await CA(RunLifecycleAsync(async opCt => {
             var prevS = Cfg;
             var candSettings = prevS.Clone();
             candSettings.GlobalProfileMergeYaml = normalized;
-            try { AppStore.ValidateSettingsCandidate(candSettings); } catch (ArgumentException ex) { throw new InvalidDataException(ex.Message, ex); }
+            ValidateSettingsCandidateOrThrow(candSettings);
             if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
-            PreparedKernelApply? prepCand = null;
-            string candidateYaml;
-            if (GetEffectiveActiveProfileId() != null) {
-                prepCand = await CA(BuildPreparedApplyAsync(
-                    null, candSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt,
-                    preParsedGlobalMergeDoc: globalDoc, strictReferenceValidation: true));
-                candidateYaml = prepCand.Built.Yaml;
-            } else {
-                var synthetic = CreateSyntheticMainConfigValidationProfile();
-                candidateYaml = _activation.BuildConfigCore(
-                    synthetic, candSettings, null, [], [],
-                    preParsedGlobalMergeDoc: globalDoc, strictReferenceValidation: true).Yaml;
-                if (Core.ResolveBinaryPath() != null) {
-                    var (ok, output) = await CA(Core.ValidateConfigYamlAsync(candidateYaml, opCt));
-                    if (!ok) {
-                        var det = HasText(output) ? output.Trim() : Msg("Core rejected configuration.", "内核拒绝了该配置。");
-                        throw new InvalidDataException(Msg(
-                            $"Core configuration validation failed: {det}",
-                            $"内核配置校验失败：{det}"));
-                    }
-                }
-            }
-            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(candidateYaml, out _, out var svcErr))
-                throw new InvalidDataException(Msg(
-                    $"Global profile merge safety check failed: {svcErr}",
-                    $"全局配置覆写安全校验失败：{svcErr}"));
-            if (!ActiveOrIntended || prepCand == null) {
-                Store.UpdateSettings(x => x.GlobalProfileMergeYaml = normalized);
-                NotifySavedPendingStart();
-                return;
-            }
-            var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
-            await CA(ApplyCandidateSettingsUnlockedAsync(
-                prepCand, wasRun, wasSys, preserveSys: null, closeConns: false,
-                () => { Store.UpdateSettings(x => x.GlobalProfileMergeYaml = normalized); return true; },
-                () => IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown,
-                () => Store.UpdateSettings(x => x.GlobalProfileMergeYaml = prevS.GlobalProfileMergeYaml),
-                () => prevS,
+            var (prepCand, candidateYaml) = await CA(BuildCandidateYamlForSettingsAsync(
+                candSettings, opCt, validateWithCore: Core.ResolveBinaryPath() != null,
+                preParsedGlobalMergeDoc: globalDoc, strictReferenceValidation: true));
+            if (prepCand == null) await CA(ValidateCandidateWithCoreAsync(candidateYaml, opCt));
+            EnsureSafeServiceConfigYaml(candidateYaml, "Global profile merge safety check failed", "全局配置覆写安全校验失败");
+            await CA(CommitAndApplyGlobalProfileMergeUnlockedAsync(
+                prevS, normalized, prepCand,
                 "Global profile merge rollback failed", "全局配置覆写回滚失败",
                 "Global profile merge apply failed and was rolled back.", "全局配置覆写应用失败，已自动回滚。",
                 opCt));
         }, ct));
     }
 
-    public Task ResetGlobalProfileMergeYamlAsync(CancellationToken ct = default) => RunLifecycleAsync(async opCt => {
-        var prevS = Cfg;
-        if (Blank(prevS.GlobalProfileMergeYaml)) return;
-        var candSettings = prevS.Clone();
-        candSettings.GlobalProfileMergeYaml = null;
-        if (ActiveOrIntended) await CA(_runtime.CancelAuxLanesAsync());
-        PreparedKernelApply? prepCand = ActiveOrIntended && GetEffectiveActiveProfileId() != null
-            ? await CA(BuildPreparedApplyAsync(null, candSettings, validateWithCore: false, isPreCommitCandidate: true, ct: opCt))
-            : null;
-        if (!ActiveOrIntended || prepCand == null) {
-            Store.UpdateSettings(x => x.GlobalProfileMergeYaml = null);
-            NotifySavedPendingStart();
-            return;
-        }
-        var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
-        await CA(ApplyCandidateSettingsUnlockedAsync(
-            prepCand, wasRun, wasSys, preserveSys: null, closeConns: false,
-            () => { Store.UpdateSettings(x => x.GlobalProfileMergeYaml = null); return true; },
-            () => IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown,
-            () => Store.UpdateSettings(x => x.GlobalProfileMergeYaml = prevS.GlobalProfileMergeYaml),
-            () => prevS,
+    public Task ResetGlobalProfileMergeYamlAsync(CancellationToken ct = default) => ResetSettingsYamlFieldAsync(
+        static s => s.GlobalProfileMergeYaml, static s => s.GlobalProfileMergeYaml = null,
+        (prevS, _, prepCand, opCt) => CommitAndApplyGlobalProfileMergeUnlockedAsync(
+            prevS, null, prepCand,
             "Global profile merge reset rollback failed", "重置全局配置覆写回滚失败",
             "Global profile merge reset failed and was rolled back.", "重置全局配置覆写失败，已自动回滚。",
-            opCt));
-    }, ct);
+            opCt),
+        ct);
 
     public async Task SaveProfileOverrideYamlAsync(string profileId, string rawYaml, CancellationToken ct = default) {
         var (normalized, preParsedProfileDoc) = Ccb.ParseAndValidateProfileMergeYaml(rawYaml, IsEn);
@@ -194,10 +169,7 @@ public sealed partial class DartController {
             var prepCand = await CA(BuildPreparedApplyAsync(
                 cand, curSettings, validateWithCore: Core.ResolveBinaryPath() != null, isPreCommitCandidate: true, ct: opCt,
                 preParsedProfileOverrideDoc: profileDoc, strictReferenceValidation: true));
-            if (!ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(prepCand.Built.Yaml, out _, out var svcErr))
-                throw new InvalidDataException(Msg(
-                    $"Profile override safety check failed: {svcErr}",
-                    $"配置覆写安全校验失败：{svcErr}"));
+            EnsureSafeServiceConfigYaml(prepCand.Built.Yaml, "Profile override safety check failed", "配置覆写安全校验失败");
 
             var isActiveAndRunning = Eq(Store.ActiveSubId, profileId) && ActiveOrIntended;
             if (!isActiveAndRunning) {
@@ -299,6 +271,25 @@ public sealed partial class DartController {
             "Main configuration rollback failed", "主配置回滚失败",
             "Main configuration apply failed and was rolled back.", "主配置应用失败，已自动回滚。",
             opCt));
+    }
+
+    private Task CommitAndApplyGlobalProfileMergeUnlockedAsync(
+        AppSettings prevS, string? nextYaml, PreparedKernelApply? prepCand,
+        string rollbackFailEn, string rollbackFailZh, string rolledBackEn, string rolledBackZh,
+        CancellationToken opCt) {
+        if (!ActiveOrIntended || prepCand == null) {
+            Store.UpdateSettings(x => x.GlobalProfileMergeYaml = nextYaml);
+            NotifySavedPendingStart();
+            return Task.CompletedTask;
+        }
+        var (wasRun, wasSys) = (ActiveOrIntended, HasSysProxy);
+        return ApplyCandidateSettingsUnlockedAsync(
+            prepCand, wasRun, wasSys, preserveSys: null, closeConns: false,
+            () => { Store.UpdateSettings(x => x.GlobalProfileMergeYaml = nextYaml); return true; },
+            () => IsCoreRunning || wasRun || _runtime.LastHotReloadOutcomeUnknown,
+            () => Store.UpdateSettings(x => x.GlobalProfileMergeYaml = prevS.GlobalProfileMergeYaml),
+            () => prevS,
+            rollbackFailEn, rollbackFailZh, rolledBackEn, rolledBackZh, opCt);
     }
     private async Task RecoverRunningCoreAfterRollbackAsync(Exception primaryEx, string label) {
         Exception? recEx = null;

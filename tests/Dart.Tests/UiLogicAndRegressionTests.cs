@@ -993,7 +993,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal("a1", ConnectionAnalytics.SortConnections(active, "duration", false, nowUtc)[0].Id);
 
         // 4-dimension aggregation across active + closed (total bytes = 6000 + 4000 + 4000 = 14000)
-        var byOutbound = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "outbound", "", "", "", "");
+        var byOutbound = ConnectionAnalytics.AggregateWithCounts(active, closed, includeClosed: true, "outbound", "", "", "", "").Groups;
         Assert.Equal(2, byOutbound.Count);
         Assert.Equal("HK-01", byOutbound[0].Key);
         Assert.Equal(2, byOutbound[0].ConnectionCount);
@@ -1003,17 +1003,17 @@ public sealed class UiLogicAndRegressionTests
         Assert.Equal(800, byOutbound[0].DownloadRate);
         Assert.InRange(byOutbound[0].TrafficShare, 10_000.0 / 14_000.0 - 0.001, 10_000.0 / 14_000.0 + 0.001);
 
-        var byHost = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "host", "", "", "", "");
+        var byHost = ConnectionAnalytics.AggregateWithCounts(active, closed, includeClosed: true, "host", "", "", "", "").Groups;
         Assert.Equal("www.youtube.com", byHost[0].Key);
 
-        var byRule = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "rule", "", "", "", "");
+        var byRule = ConnectionAnalytics.AggregateWithCounts(active, closed, includeClosed: true, "rule", "", "", "", "").Groups;
         Assert.Equal("GEOSITE · youtube", byRule[0].Key);
 
-        var byProc = ConnectionAnalytics.Aggregate(active, closed, includeClosed: true, "process", "", "", "", "");
+        var byProc = ConnectionAnalytics.AggregateWithCounts(active, closed, includeClosed: true, "process", "", "", "", "").Groups;
         Assert.Equal("chrome.exe", byProc[0].Key);
 
         // Active-only scope excludes c3
-        var activeOnly = ConnectionAnalytics.Aggregate(active, closed, includeClosed: false, "outbound", "", "", "", "");
+        var activeOnly = ConnectionAnalytics.AggregateWithCounts(active, closed, includeClosed: false, "outbound", "", "", "", "").Groups;
         Assert.Equal(1, activeOnly[0].ConnectionCount);
     }
 

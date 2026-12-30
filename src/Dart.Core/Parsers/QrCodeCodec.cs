@@ -160,22 +160,10 @@ public static class QrCodeCodec {
 
             if (minLuma == maxLuma) return false;
 
-            return TryDecodeLuminanceCore(luminance, width, height, invertInPlace: true, out text);
+            return TryDecodeLuminanceCore(luminance, width, height, out text);
         } finally {
             ArrayPool<byte>.Shared.Return(luminance);
         }
-    }
-
-    public static bool TryDecodeLuminance(byte[]? luminance, int width, int height, out string text) {
-        text = "";
-        if (luminance == null || width <= 0 || height <= 0) return false;
-        var pixelCountLong = (long)width * height;
-        if (pixelCountLong <= 0 || pixelCountLong > luminance.Length) return false;
-
-        var pixelCount = (int)pixelCountLong;
-        if (luminance.AsSpan(0, pixelCount).IndexOfAnyExcept(luminance[0]) < 0) return false;
-
-        return TryDecodeLuminanceCore(luminance, width, height, invertInPlace: false, out text);
     }
 
     public static QrPayloadKind ClassifyPayload(string? decodedText, out string normalized) {
@@ -196,26 +184,15 @@ public static class QrCodeCodec {
         return QrPayloadKind.Invalid;
     }
 
-    private static bool TryDecodeLuminanceCore(
-        byte[] luminance, int width, int height, bool invertInPlace, out string text) {
+    private static bool TryDecodeLuminanceCore(byte[] luminance, int width, int height, out string text) {
         var pixelCount = width * height;
         var source = new RawLuminanceSource(luminance, width, height);
         var reader = new QRCodeReader();
         if (TryDecodeSource(reader, source, out text)) return true;
 
-        if (invertInPlace) {
-            var span = luminance.AsSpan(0, pixelCount);
-            InvertLuminance(span, span);
-            return TryDecodeSource(reader, new RawLuminanceSource(luminance, width, height), out text);
-        }
-
-        var inverted = ArrayPool<byte>.Shared.Rent(pixelCount);
-        try {
-            InvertLuminance(luminance.AsSpan(0, pixelCount), inverted.AsSpan(0, pixelCount));
-            return TryDecodeSource(reader, new RawLuminanceSource(inverted, width, height), out text);
-        } finally {
-            ArrayPool<byte>.Shared.Return(inverted);
-        }
+        var span = luminance.AsSpan(0, pixelCount);
+        InvertLuminance(span, span);
+        return TryDecodeSource(reader, new RawLuminanceSource(luminance, width, height), out text);
     }
 
     private static void InvertLuminance(ReadOnlySpan<byte> src, Span<byte> dst) {

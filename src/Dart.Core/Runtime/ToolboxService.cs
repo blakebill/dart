@@ -799,10 +799,6 @@ public sealed partial class ToolboxService(
         }
         return [.. set.OrderByDescending(static s => s.Length)];
     }
-    public static string RedactText(string? text, IReadOnlyList<string> secrets) => string.IsNullOrEmpty(text) ? ""
-        : secrets.Count == 0 ? ApplyRegexRedaction(text)
-        : secrets.Count == 1 ? ApplyRegexRedaction(secrets[0] is { Length: > 0 } s ? text.Replace(s, "<redacted>", IC) : text)
-        : RedactWithMatcher(text, SecretMatcher.Build(secrets));
     private static string RedactWithMatcher(string? text, SecretMatcher? m) =>
         string.IsNullOrEmpty(text) ? "" : ApplyRegexRedaction(m != null ? m.Redact(text) : text);
     private static string ApplyRegexRedaction(string s) {

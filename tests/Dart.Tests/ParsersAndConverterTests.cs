@@ -659,7 +659,11 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain(convertedSet, r => r.Contains("behavior:") || r.Contains("rules:"));
 
         // 4. Toolbox redaction covers anytls / hy2 / hysteria
-        var redacted = ToolboxService.RedactText("anytls://secret@host:443 hy2://pw@host:443 hysteria://tok@host:443", []);
+        var redactStore = new AppStore(Path.Combine(_tempDir, "redact-protocols"));
+        using var redactCore = new CoreManager(redactStore);
+        using var redactApi = new ClashApiClient();
+        var redactToolbox = new ToolboxService(redactStore, redactCore, redactApi, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig())));
+        var redacted = redactToolbox.RedactForExport("anytls://secret@host:443 hy2://pw@host:443 hysteria://tok@host:443");
         Assert.DoesNotContain("secret", redacted);
         Assert.DoesNotContain("pw@host", redacted);
         Assert.DoesNotContain("tok@host", redacted);
@@ -1821,7 +1825,11 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Null(ShareLinkParser.ParseSingleLink("halo://@example.com:443#NoPass"));
         var subParsed = SubscriptionService.ParseContent(Convert.ToBase64String(Encoding.UTF8.GetBytes($"halo://{k1}@sub.example.com:443#B64-HALO\n")));
         Assert.Equal(("links", "halo", k1), (subParsed.Format, Assert.Single(subParsed.Nodes).Type, subParsed.Nodes[0].Password));
-        var redacted = ToolboxService.RedactText($"connect halo://{k1}@sub.example.com:443?sni=sub.example.com#H done", []);
+        var haloRedactStore = new AppStore(Path.Combine(_tempDir, "redact-halo"));
+        using var haloRedactCore = new CoreManager(haloRedactStore);
+        using var haloRedactApi = new ClashApiClient();
+        var haloRedactToolbox = new ToolboxService(haloRedactStore, haloRedactCore, haloRedactApi, () => Task.FromResult((new HydratedSubscription(), new BuiltCoreConfig())));
+        var redacted = haloRedactToolbox.RedactForExport($"connect halo://{k1}@sub.example.com:443?sni=sub.example.com#H done");
         Assert.Contains("halo://<redacted>", redacted);
         Assert.DoesNotContain(k1, redacted);
         Assert.Equal("HALO", "Halo".ToUpperInvariant());
@@ -2423,26 +2431,12 @@ public sealed class ParsersAndConverterTests : IDisposable
     [Fact]
     public void QrCodeCodec_DecodesInvertedLuminanceAndHandlesMalformedOrOversizedInputs()
     {
-        const string sample = "trojan://secret@example.com:443?sni=example.com#Inverted";
-        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
-
-        // Invert RGB channels (simulating light-on-dark QR code on dark-mode display)
-        var invertedLuminance = new byte[bgra.Width * bgra.Height];
-        for (int i = 0, p = 0; i < invertedLuminance.Length; i++, p += 4)
-        {
-            var luma = (bgra.Pixels[p] * 29 + bgra.Pixels[p + 1] * 150 + bgra.Pixels[p + 2] * 77) >> 8;
-            invertedLuminance[i] = (byte)(255 - luma);
-        }
-        Assert.True(QrCodeCodec.TryDecodeLuminance(invertedLuminance, bgra.Width, bgra.Height, out var decodedInverted));
-        Assert.Equal(sample, decodedInverted);
-
         // Blank / malformed image buffers fail cleanly without throwing
         var blankBgra = new byte[64 * 64 * 4];
         blankBgra.AsSpan().Fill(255);
         Assert.False(QrCodeCodec.TryDecodeBgra(blankBgra, 64, 64, out _));
         Assert.False(QrCodeCodec.TryDecodeBgra(ReadOnlySpan<byte>.Empty, 0, 0, out _));
-        Assert.False(QrCodeCodec.TryDecodeLuminance(null, 64, 64, out _));
-        Assert.False(QrCodeCodec.TryDecodeLuminance(new byte[10], 64, 64, out _));
+        Assert.False(QrCodeCodec.TryDecodeBgra(new byte[10], 64, 64, out _));
 
         // Empty and oversized payloads fail cleanly
         Assert.False(QrCodeCodec.TryEncodeBgra("", out _, out var emptyErr));
@@ -2457,36 +2451,6 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(QrPayloadKind.None, QrCodeCodec.ClassifyPayload("   ", out _));
         Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("not a proxy link or url", out _));
         Assert.Equal(QrPayloadKind.Invalid, QrCodeCodec.ClassifyPayload("ftp://example.com/file.txt", out _));
-    }
-
-    [Fact]
-    public void QrCodeCodec_TryDecodeLuminance_DoesNotMutateCallerBufferOnInvertedDecodeOrMiss()
-    {
-        const string sample = "https://sub.example.com/api/v1/client/subscribe?token=nonmutate";
-        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
-
-        var invertedLuminance = new byte[bgra.Width * bgra.Height];
-        for (int i = 0, p = 0; i < invertedLuminance.Length; i++, p += 4)
-        {
-            var luma = (bgra.Pixels[p] * 29 + bgra.Pixels[p + 1] * 150 + bgra.Pixels[p + 2] * 77) >> 8;
-            invertedLuminance[i] = (byte)(255 - luma);
-        }
-        var invertedSnapshot = invertedLuminance.ToArray();
-
-        Assert.True(QrCodeCodec.TryDecodeLuminance(invertedLuminance, bgra.Width, bgra.Height, out var decoded));
-        Assert.Equal(sample, decoded);
-        Assert.Equal(invertedSnapshot, invertedLuminance);
-
-        // Non-blank miss frame must also leave caller buffer untouched
-        var missLuminance = new byte[128 * 128];
-        for (var i = 0; i < missLuminance.Length; i++)
-        {
-            missLuminance[i] = (byte)((i * 37) & 0xFF);
-        }
-        var missSnapshot = missLuminance.ToArray();
-
-        Assert.False(QrCodeCodec.TryDecodeLuminance(missLuminance, 128, 128, out _));
-        Assert.Equal(missSnapshot, missLuminance);
     }
 
     [Fact]

@@ -1081,7 +1081,40 @@ public static partial class CoreConfigBuilder {
     }
 
     // --- Unified Scoped DNS Engine ---
+    private enum DnsPatternKind { Empty, Exact, Suffix, ExactOrSuffix, Wildcard }
+
+    private static ReadOnlySpan<char> NormalizeDomainSpan(ReadOnlySpan<char> domain) => domain.Trim().TrimEnd('.');
+
+    private static DnsPatternKind ClassifyDnsPattern(ReadOnlySpan<char> raw, out ReadOnlySpan<char> key, out int score) {
+        var p = NormalizeDomainSpan(raw);
+        if (p.IsEmpty) { key = default; score = 0; return DnsPatternKind.Empty; }
+        if (p.StartsWith("+.", Ord)) { key = p[2..]; score = 1_000 + p.TrimStart(".*+").Length; return DnsPatternKind.ExactOrSuffix; }
+        if (p.StartsWith("*.", Ord)) { key = p[2..]; score = 1_000 + p.TrimStart(".*+").Length; return DnsPatternKind.Suffix; }
+        if (p[0] == '.') { key = p[1..]; score = 1_000 + p.TrimStart(".*+").Length; return DnsPatternKind.Suffix; }
+        if (!p.Contains('*')) { key = p; score = 10_000 + p.Length; return DnsPatternKind.Exact; }
+        key = p;
+        score = 1_000 + p.TrimStart(".*+").Length;
+        return DnsPatternKind.Wildcard;
+    }
+
+    private ref struct DomainSuffixEnumerator(ReadOnlySpan<char> domain) {
+        private ReadOnlySpan<char> _rem = NormalizeDomainSpan(domain);
+        public ReadOnlySpan<char> Current { get; private set; }
+        public DomainSuffixEnumerator GetEnumerator() => this;
+        public bool MoveNext() {
+            var dot = _rem.IndexOf('.');
+            if (dot < 0) return false;
+            _rem = _rem[(dot + 1)..];
+            if (_rem.IsEmpty) return false;
+            Current = _rem;
+            return true;
+        }
+    }
+
     private sealed class PolicyTable {
+        private delegate bool EntryVisitor<TState>(ref TState state, int idx, int score);
+        private delegate bool WildcardFilter<TState>(in TState state, int idx, int score);
+
         public readonly List<(string Key, string[] Parts, List<string> Servers)> Entries = [];
         private readonly Dictionary<string, int> _idx = new(OrdCmp);
         private readonly Dictionary<string, List<(int Idx, int Score)>> _exact = new(CiCmp);
@@ -1104,97 +1137,65 @@ public static partial class CoreConfigBuilder {
             }
             foreach (var raw in parts) {
                 if (!IsExplicitPolicy(raw)) continue;
-                var p = raw.AsSpan().Trim().TrimEnd('.');
-                if (p.IsEmpty) continue;
-                if (p.StartsWith("+.", Ord)) {
-                    var sc = 1_000 + p.TrimStart(".*+").Length;
-                    var s = p[2..].ToString();
-                    AddBucket(_exact, s, idx, sc);
-                    AddBucket(_suffix, s, idx, sc);
-                } else if (p.StartsWith("*.", Ord)) {
-                    AddBucket(_suffix, p[2..].ToString(), idx, 1_000 + p.TrimStart(".*+").Length);
-                } else if (p[0] == '.') {
-                    AddBucket(_suffix, p[1..].ToString(), idx, 1_000 + p.TrimStart(".*+").Length);
-                } else if (!p.Contains('*')) {
-                    AddBucket(_exact, p.ToString(), idx, 10_000 + p.Length);
-                } else {
-                    _wild.Add((raw, idx, 1_000 + p.TrimStart(".*+").Length));
+                switch (ClassifyDnsPattern(raw, out var key, out var sc)) {
+                    case DnsPatternKind.ExactOrSuffix:
+                        var s = key.ToString();
+                        AddBucket(_exact, s, idx, sc);
+                        AddBucket(_suffix, s, idx, sc);
+                        break;
+                    case DnsPatternKind.Suffix: AddBucket(_suffix, key.ToString(), idx, sc); break;
+                    case DnsPatternKind.Exact: AddBucket(_exact, key.ToString(), idx, sc); break;
+                    case DnsPatternKind.Wildcard: _wild.Add((raw, idx, sc)); break;
                 }
             }
+        }
+
+        private void VisitMatches<TState>(
+            string domain, ref TState state, EntryVisitor<TState> visit, WildcardFilter<TState>? shouldCheckWildcard = null) {
+            var d = NormalizeDomainSpan(domain);
+            if (d.IsEmpty) return;
+            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex))
+                foreach (var (idx, sc) in ex) if (!visit(ref state, idx, sc)) return;
+            if (_suffix.Count > 0) {
+                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+                foreach (var suffix in new DomainSuffixEnumerator(d))
+                    if (sl.TryGetValue(suffix, out var sf))
+                        foreach (var (idx, sc) in sf) if (!visit(ref state, idx, sc)) return;
+            }
+            foreach (var (pat, idx, sc) in _wild)
+                if ((shouldCheckWildcard == null || shouldCheckWildcard(in state, idx, sc))
+                    && WildcardMatch(pat, domain) && !visit(ref state, idx, sc))
+                    return;
         }
 
         public bool MatchesAnyDomain(string domain) {
-            var d = domain.AsSpan().Trim().TrimEnd('.');
-            if (d.IsEmpty) return false;
-            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(d)) return true;
-            if (_suffix.Count > 0) {
-                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
-                var rem = d;
-                while (rem.IndexOf('.') is >= 0 and var dot) {
-                    rem = rem[(dot + 1)..];
-                    if (rem.IsEmpty) break;
-                    if (sl.ContainsKey(rem)) return true;
-                }
-            }
-            foreach (var (pat, _, _) in _wild) if (WildcardMatch(pat, domain)) return true;
-            return false;
+            var matched = false;
+            VisitMatches(domain, ref matched, static (ref bool m, int _, int _) => { m = true; return false; });
+            return matched;
         }
 
         public (bool Matched, bool AllSelf) InspectBootstrap(string host, HashSet<string> selfSet) {
-            var d = host.AsSpan().Trim().TrimEnd('.');
-            if (d.IsEmpty) return (false, false);
-            bool m = false;
-            bool CheckEntry(int idx) {
-                m = true;
-                foreach (var s in Entries[idx].Servers)
-                    if (ParseDnsEndpoint(s).Host is { Length: > 0 } h && !selfSet.Contains(h))
-                        return true;
-                return false;
-            }
-            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex))
-                foreach (var (idx, _) in ex) if (CheckEntry(idx)) return (true, false);
-            if (_suffix.Count > 0) {
-                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
-                var rem = d;
-                while (rem.IndexOf('.') is >= 0 and var dot) {
-                    rem = rem[(dot + 1)..];
-                    if (rem.IsEmpty) break;
-                    if (sl.TryGetValue(rem, out var sf))
-                        foreach (var (idx, _) in sf) if (CheckEntry(idx)) return (true, false);
-                }
-            }
-            foreach (var (pat, idx, _) in _wild)
-                if (WildcardMatch(pat, host) && CheckEntry(idx)) return (true, false);
-            return (m, m);
+            var state = (Table: this, SelfSet: selfSet, Matched: false, HasNonSelf: false);
+            VisitMatches(host, ref state, static (ref (PolicyTable Table, HashSet<string> SelfSet, bool Matched, bool HasNonSelf) st, int idx, int _) => {
+                st.Matched = true;
+                foreach (var s in st.Table.Entries[idx].Servers)
+                    if (ParseDnsEndpoint(s).Host is { Length: > 0 } h && !st.SelfSet.Contains(h)) { st.HasNonSelf = true; return false; }
+                return true;
+            });
+            return (state.Matched, state.Matched && !state.HasNonSelf);
         }
 
         public List<string>? FindBestMatch(string primary, string canonical) {
-            int bestSc = 0, bestIdx = int.MaxValue;
-            void Consider(int idx, int sc) {
-                if (sc > bestSc || (sc == bestSc && idx < bestIdx)) (bestSc, bestIdx) = (sc, idx);
+            var state = (BestSc: 0, BestIdx: int.MaxValue);
+            static bool Better(in (int BestSc, int BestIdx) st, int idx, int sc) =>
+                sc > st.BestSc || (sc == st.BestSc && idx < st.BestIdx);
+            static bool Consider(ref (int BestSc, int BestIdx) st, int idx, int sc) {
+                if (Better(in st, idx, sc)) st = (sc, idx);
+                return true;
             }
-            void Scan(string domain) {
-                var d = domain.AsSpan().Trim().TrimEnd('.');
-                if (d.IsEmpty) return;
-                if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex))
-                    foreach (var (idx, sc) in ex) Consider(idx, sc);
-                if (_suffix.Count > 0) {
-                    var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
-                    var rem = d;
-                    while (rem.IndexOf('.') is >= 0 and var dot) {
-                        rem = rem[(dot + 1)..];
-                        if (rem.IsEmpty) break;
-                        if (sl.TryGetValue(rem, out var sf))
-                            foreach (var (idx, sc) in sf) Consider(idx, sc);
-                    }
-                }
-                foreach (var (pat, idx, sc) in _wild)
-                    if ((sc > bestSc || (sc == bestSc && idx < bestIdx)) && WildcardMatch(pat, domain))
-                        (bestSc, bestIdx) = (sc, idx);
-            }
-            Scan(primary);
-            if (!EqI(canonical, primary)) Scan(canonical);
-            return bestSc > 0 ? Entries[bestIdx].Servers : null;
+            VisitMatches(primary, ref state, Consider, Better);
+            if (!EqI(canonical, primary)) VisitMatches(canonical, ref state, Consider, Better);
+            return state.BestSc > 0 ? Entries[state.BestIdx].Servers : null;
         }
     }
 
@@ -1207,16 +1208,12 @@ public static partial class CoreConfigBuilder {
             _domains = domains;
             var sl = _properSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
             foreach (var raw in domains) {
-                var d = raw.AsSpan().Trim().TrimEnd('.');
+                var d = NormalizeDomainSpan(raw);
                 if (d.IsEmpty) continue;
                 var norm = d.Length == raw.Length ? raw : d.ToString();
                 if (!_exact.Add(norm)) continue;
-                var rem = d;
-                while (rem.IndexOf('.') is >= 0 and var dot) {
-                    rem = rem[(dot + 1)..];
-                    if (rem.IsEmpty) break;
-                    if (!sl.Contains(rem)) _properSuffixes.Add(rem.ToString());
-                }
+                foreach (var suffix in new DomainSuffixEnumerator(d))
+                    if (!sl.Contains(suffix)) _properSuffixes.Add(suffix.ToString());
             }
         }
 
@@ -1226,19 +1223,11 @@ public static partial class CoreConfigBuilder {
             var sl = _properSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
             foreach (var raw in parts) {
                 if (!IsExplicitPolicy(raw)) continue;
-                var p = raw.AsSpan().Trim().TrimEnd('.');
-                if (p.IsEmpty) continue;
-                if (p.StartsWith("+.", Ord)) {
-                    var s = p[2..];
-                    if (el.Contains(s) || sl.Contains(s)) return true;
-                } else if (p.StartsWith("*.", Ord)) {
-                    if (sl.Contains(p[2..])) return true;
-                } else if (p[0] == '.') {
-                    if (sl.Contains(p[1..])) return true;
-                } else if (!p.Contains('*')) {
-                    if (el.Contains(p)) return true;
-                } else {
-                    foreach (var d in _domains) if (WildcardMatch(raw, d)) return true;
+                switch (ClassifyDnsPattern(raw, out var key, out _)) {
+                    case DnsPatternKind.ExactOrSuffix: if (el.Contains(key) || sl.Contains(key)) return true; break;
+                    case DnsPatternKind.Suffix: if (sl.Contains(key)) return true; break;
+                    case DnsPatternKind.Exact: if (el.Contains(key)) return true; break;
+                    case DnsPatternKind.Wildcard: foreach (var d in _domains) if (WildcardMatch(raw, d)) return true; break;
                 }
             }
             return false;
@@ -1645,25 +1634,20 @@ public static partial class CoreConfigBuilder {
         private readonly List<(int Order, string Pattern, TValue Value)> _general = [];
 
         public void Add(string pattern, int order, TValue value) {
-            var p = pattern.AsSpan().Trim().TrimEnd('.');
-            if (p.IsEmpty) return;
-            if (p.StartsWith("+.", Ord)) {
-                var s = p[2..].ToString();
-                _exact.TryAdd(s, (order, value));
-                _suffix.TryAdd(s, (order, value));
-            } else if (p.StartsWith("*.", Ord)) {
-                _suffix.TryAdd(p[2..].ToString(), (order, value));
-            } else if (p[0] == '.') {
-                _suffix.TryAdd(p[1..].ToString(), (order, value));
-            } else if (!p.Contains('*')) {
-                _exact.TryAdd(p.ToString(), (order, value));
-            } else {
-                _general.Add((order, pattern, value));
+            switch (ClassifyDnsPattern(pattern, out var key, out _)) {
+                case DnsPatternKind.ExactOrSuffix:
+                    var s = key.ToString();
+                    _exact.TryAdd(s, (order, value));
+                    _suffix.TryAdd(s, (order, value));
+                    break;
+                case DnsPatternKind.Suffix: _suffix.TryAdd(key.ToString(), (order, value)); break;
+                case DnsPatternKind.Exact: _exact.TryAdd(key.ToString(), (order, value)); break;
+                case DnsPatternKind.Wildcard: _general.Add((order, pattern, value)); break;
             }
         }
 
         public bool TryFindFirst(string domain, out TValue value) {
-            var d = domain.AsSpan().Trim().TrimEnd('.');
+            var d = NormalizeDomainSpan(domain);
             if (d.IsEmpty) { value = default!; return false; }
             var bestOrder = int.MaxValue;
             TValue bestVal = default!;
@@ -1671,13 +1655,9 @@ public static partial class CoreConfigBuilder {
                 (bestOrder, bestVal) = ex;
             if (_suffix.Count > 0) {
                 var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
-                var rem = d;
-                while (rem.IndexOf('.') is >= 0 and var dot) {
-                    rem = rem[(dot + 1)..];
-                    if (rem.IsEmpty) break;
-                    if (sl.TryGetValue(rem, out var sf) && sf.Order < bestOrder)
+                foreach (var suffix in new DomainSuffixEnumerator(d))
+                    if (sl.TryGetValue(suffix, out var sf) && sf.Order < bestOrder)
                         (bestOrder, bestVal) = sf;
-                }
             }
             foreach (var (ord, pat, val) in _general) {
                 if (ord >= bestOrder) break;

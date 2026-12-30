@@ -3410,7 +3410,7 @@ public sealed class UiLogicAndRegressionTests
 
         var refreshStart = source.IndexOf("private void Refresh()", StringComparison.Ordinal);
         Assert.True(refreshStart >= 0, "Could not locate Refresh() in ProfilesView.cs.");
-        var refreshEnd = source.IndexOf("private UIElement BuildSubscriptionCard(", refreshStart, StringComparison.Ordinal);
+        var refreshEnd = source.IndexOf("private bool MatchesSubOrder(", refreshStart, StringComparison.Ordinal);
         Assert.True(refreshEnd > refreshStart, "Could not locate end of Refresh() in ProfilesView.cs.");
         var refreshBody = source[refreshStart..refreshEnd];
 
@@ -3426,6 +3426,7 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("return;", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("Ctrl.History.Has(", localSegment, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(_cardsStack", localSegment, StringComparison.Ordinal);
+        Assert.DoesNotContain("ProfilesRenderHelper.ReconcileKeyedSlots(", localSegment, StringComparison.Ordinal);
     }
 
     [Fact]

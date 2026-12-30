@@ -1230,8 +1230,8 @@ public sealed class ProfileHistoryStore {
         }
     }
 
-    private bool WriteCompressedTemp(string tempPath, HydratedSubscription previousProfile, DateTimeOffset now) {
-        var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
+    private bool TryPrepareEnvelopeBytes(HydratedSubscription previousProfile, DateTimeOffset now, out byte[] json) {
+        json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
             Version = HistoryVersion,
             SavedAt = now.ToUnixTimeMilliseconds(),
             Profile = previousProfile,
@@ -1239,6 +1239,28 @@ public sealed class ProfileHistoryStore {
         if (json.Length > MaxUncompressedBytes) return false;
         DuringCompressForTest?.Invoke(previousProfile.Id);
         Directory.CreateDirectory(DirectoryPath);
+        return true;
+    }
+
+    private (DateTimeOffset Now, string Key, string Path, string TempPath) PrepareSaveTargets(string profileId) {
+        var now = _timeProvider.GetUtcNow();
+        var key = EntryKey(profileId);
+        var path = EntryPathFromKey(key);
+        return (now, key, path, FileUtils.UniqueSibling(path));
+    }
+
+    private void ApplyCustomTimestamp(string path, DateTimeOffset now) {
+        if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
+    }
+
+    private void CommitReplacedEntryLocked(string key, string path, DateTimeOffset now) {
+        ApplyCustomTimestamp(path, now);
+        _index[key] = now;
+        PruneLocked();
+    }
+
+    private bool WriteCompressedTemp(string tempPath, HydratedSubscription previousProfile, DateTimeOffset now) {
+        if (!TryPrepareEnvelopeBytes(previousProfile, now, out var json)) return false;
         long compressedLen;
         using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536)) {
             using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true)) gz.Write(json);
@@ -1251,14 +1273,7 @@ public sealed class ProfileHistoryStore {
     private async Task<bool> WriteCompressedTempAsync(
         string tempPath, HydratedSubscription previousProfile, DateTimeOffset now, CancellationToken ct) {
         ct.ThrowIfCancellationRequested();
-        var json = JsonSerializer.SerializeToUtf8Bytes(new ProfileHistoryEnvelope {
-            Version = HistoryVersion,
-            SavedAt = now.ToUnixTimeMilliseconds(),
-            Profile = previousProfile,
-        }, J.Compact.ProfileHistoryEnvelope);
-        if (json.Length > MaxUncompressedBytes) return false;
-        DuringCompressForTest?.Invoke(previousProfile.Id);
-        Directory.CreateDirectory(DirectoryPath);
+        if (!TryPrepareEnvelopeBytes(previousProfile, now, out var json)) return false;
         long compressedLen;
         await using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous)) {
             await using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true)) {
@@ -1273,19 +1288,14 @@ public sealed class ProfileHistoryStore {
 
     public void Save(HydratedSubscription previousProfile) {
         if (string.IsNullOrWhiteSpace(previousProfile.Id)) return;
-        var now = _timeProvider.GetUtcNow();
-        var key = EntryKey(previousProfile.Id);
-        var path = EntryPathFromKey(key);
-        var temp = FileUtils.UniqueSibling(path);
+        var (now, key, path, temp) = PrepareSaveTargets(previousProfile.Id);
         try {
             if (!WriteCompressedTemp(temp, previousProfile, now)) return;
-            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
+            ApplyCustomTimestamp(temp, now);
             _gate.Wait();
             try {
                 FileUtils.ReplaceFile(temp, path);
-                if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
-                _index[key] = now;
-                PruneLocked();
+                CommitReplacedEntryLocked(key, path, now);
             } finally {
                 _gate.Release();
             }
@@ -1297,19 +1307,14 @@ public sealed class ProfileHistoryStore {
     public async Task SaveAsync(HydratedSubscription previousProfile, CancellationToken ct = default) {
         if (string.IsNullOrWhiteSpace(previousProfile.Id)) return;
         ct.ThrowIfCancellationRequested();
-        var now = _timeProvider.GetUtcNow();
-        var key = EntryKey(previousProfile.Id);
-        var path = EntryPathFromKey(key);
-        var temp = FileUtils.UniqueSibling(path);
+        var (now, key, path, temp) = PrepareSaveTargets(previousProfile.Id);
         try {
             if (!await WriteCompressedTempAsync(temp, previousProfile, now, ct).ConfigureAwait(false)) return;
-            if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
+            ApplyCustomTimestamp(temp, now);
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try {
                 await FileUtils.ReplaceFileAsync(temp, path, ct).ConfigureAwait(false);
-                if (_timeProvider != TimeProvider.System) File.SetLastWriteTimeUtc(path, now.UtcDateTime);
-                _index[key] = now;
-                PruneLocked();
+                CommitReplacedEntryLocked(key, path, now);
             } finally {
                 _gate.Release();
             }

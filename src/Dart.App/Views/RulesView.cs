@@ -15,6 +15,7 @@ using static System.Math;
 using static Dart.App.Helpers.UiKit;
 using static Microsoft.UI.Xaml.Visibility;
 using AD = Dart.App.Dialogs.AppDialogs;
+using AP = Microsoft.UI.Xaml.Automation.AutomationProperties;
 using HAlign = Microsoft.UI.Xaml.HorizontalAlignment;
 
 namespace Dart.App.Views;
@@ -41,6 +42,8 @@ public sealed partial class RulesView : ShellPageBase {
         _refreshCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Refresh), "R", id: "RulesRefreshButton");
     private readonly AppBarSeparator _addLocalSep = new();
     private readonly StackPanel _localPane = new() { Spacing = 6 }, _localList = new() { Spacing = 6 };
+    private readonly KeyedCardReconciler<LocalRuleCardSlot> _localReconciler = new();
+    private readonly KeyedCardReconciler<RemoteRuleSetCardSlot> _remoteReconciler = new();
     private readonly InfoBar _localInfoBar = MakeInfoBar(open: true);
     private readonly List<LiveRuleRowControl> _activeLiveRows = [];
     private readonly Stack<LiveRuleRowControl> _liveRowPool = new();
@@ -55,7 +58,7 @@ public sealed partial class RulesView : ShellPageBase {
     private Border? _liveEmptyHost;
     private List<RuleDisplayItem> _cachedRules = [];
     private IReadOnlyList<RuleDisplayItem> _filteredRules = [];
-    private int _cachedRulesVer, _lastFilterVer = -1, _lastLocalHash, _lastRemoteHash, _visibleLiveLimit = InitialLiveRuleWindow;
+    private int _cachedRulesVer, _lastFilterVer = -1, _visibleLiveLimit = InitialLiveRuleWindow;
     private byte _liveTargetCatId = 255, _lastFilterCatId = 255;
     private int? _authoritativeTotalRuleCount;
 
@@ -63,6 +66,9 @@ public sealed partial class RulesView : ShellPageBase {
     protected override bool UseHostScrollHook => true;
     internal int RealizedLiveRuleRowCountForTest => _activeLiveRows.Count;
     internal int AuthoritativeLiveLoadCountForTest { get; private set; }
+    internal UIElement? GetLocalRuleCardForTest(string id) => _localReconciler.TryGetCard(id, out var slot) ? slot.Card : null;
+    internal UIElement? GetRemoteRuleSetCardForTest(string id) => _remoteReconciler.TryGetCard(id, out var slot) ? slot.Card : null;
+    internal void RefreshStoreRulesForTest() { EnsureBuilt(); RenderStoreRulesSync(Lang, _authoritativeTotalRuleCount, Ctrl.Core.IsRunning); }
     internal void TriggerLiveSubTabSwitchSyncForTest() { EnsureBuilt(); _tabBar.SelectedItem = _tabItems[2]; }
     internal async Task SelectSubTabForTestAsync(string subTab) {
         EnsureBuilt();
@@ -368,7 +374,7 @@ public sealed partial class RulesView : ShellPageBase {
         (_cachedSubRuleCountSubId, _cachedSubRuleCountVer, _cachedSubRuleCount, _lastValidSubRuleCount) =
             (subId, mutVer, count, count);
         if (refreshBadge && _authoritativeTotalRuleCount == null)
-            UpdateSummaryBadge(Lang, Ctrl.Store.ListLocalRules().Count, Ctrl.Store.ListCustomRuleSets().Count, count, Ctrl.Core.IsRunning);
+            UpdateSummaryBadge(Lang, Ctrl.Store.LocalRulesCount, Ctrl.Store.CustomRuleSetsCount, count, Ctrl.Core.IsRunning);
     }
     private int ResolveStoreRuleCountSync(int? totalOverride) {
         if (totalOverride.HasValue) return totalOverride.Value;
@@ -414,33 +420,62 @@ public sealed partial class RulesView : ShellPageBase {
                              : $"本地 {localCount} 组 · 远程集 {remoteCount} 个 · {total} 条规则", isLive ? "pass" : "accent");
     }
     private void RenderStoreRulesSync(string lang, int? totalOverride, bool isLive) {
-        var (en, localRules, remoteSets) = (lang == "en", Ctrl.Store.ListLocalRules(), Ctrl.Store.ListCustomRuleSets());
+        var en = lang == "en";
         var total = ResolveStoreRuleCountSync(totalOverride);
-        UpdateSummaryBadge(lang, localRules.Count, remoteSets.Count, total, isLive);
+        UpdateSummaryBadge(lang, Ctrl.Store.LocalRulesCount, Ctrl.Store.CustomRuleSetsCount, total, isLive);
         if (_activeSubTab == "local") {
-            var hc = new HashCode();
-            hc.Add(HashCode.Combine(lang, ThemeKey, localRules.Count));
-            foreach (var r in localRules) {
-                hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.Mode, r.MatchType, r.Target));
-                foreach (var x in r.Rules) hc.Add(x);
-                foreach (var x in r.Values) hc.Add(x);
-            }
-            SyncStaticList(_localList, localRules, hc.ToHashCode(), ref _lastLocalHash,
-                en ? "No custom rules yet. Click New Rule above to create one." : "暂无自定义规则，点击右上角「新建规则」即可创建。",
-                lr => BuildLocalRuleCard(lr, lang, en));
+            var stamp = new RulesListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.LocalRulesRevision);
+            if (_localReconciler.ShouldSkip(stamp, _localList.Children.Count)) return;
+            var localRules = Ctrl.Store.ListLocalRules();
+            _localReconciler.Reconcile(
+                localRules,
+                stamp,
+                static r => r.Id,
+                RuleCardRenderHelper.ComputeLocalRuleCardFingerprint,
+                lr => BuildLocalRuleCard(lr, lang, en),
+                static (slot, lr) => slot.Update(lr),
+                (idx, slot) => _localList.Children.Insert(idx, slot.Card),
+                idx => _localList.Children.RemoveAt(idx),
+                (fromIdx, toIdx) => _localList.Children.Move((uint)fromIdx, (uint)toIdx),
+                () => _localList.Children.Clear(),
+                () => _localList.Children.Add(MakeEmptyPanel(
+                    en ? "No custom rules yet. Click New Rule above to create one."
+                       : "暂无自定义规则，点击右上角「新建规则」即可创建。")),
+                () => _localList.Children.Count);
         } else if (_activeSubTab == "remote") {
             EnsureRemotePaneBuilt();
-            var hc = new HashCode();
-            hc.Add(HashCode.Combine(lang, ThemeKey, remoteSets.Count));
-            foreach (var r in remoteSets) {
-                hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.AutoUpdateMinutes, r.Target, r.Count, r.Url, r.Error));
-                hc.Add(HashCode.Combine(r.MetadataRevision, r.ContentRevision, r.UpdatedAt));
-            }
-            SyncStaticList(_remoteList!, remoteSets, hc.ToHashCode(), ref _lastRemoteHash,
-                en ? "No remote rule-sets yet. Enter a rule-set URL above to add one." : "暂无远程规则集，请在上方输入规则集链接并添加。",
-                crs => BuildRemoteRuleSetCard(crs, lang, en));
+            var stamp = new RulesListRenderStamp(lang, ThemeKey, Ctrl.Store.StoreEpoch, Ctrl.Store.CustomRuleSetsVersion);
+            if (_remoteReconciler.ShouldSkip(stamp, _remoteList!.Children.Count)) return;
+            var remoteSets = Ctrl.Store.ListCustomRuleSets();
+            _remoteReconciler.Reconcile(
+                remoteSets,
+                stamp,
+                static r => r.Id,
+                RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint,
+                crs => BuildRemoteRuleSetCard(crs, lang, en),
+                static (slot, crs) => slot.Update(crs),
+                (idx, slot) => _remoteList.Children.Insert(idx, slot.Card),
+                idx => _remoteList.Children.RemoveAt(idx),
+                (fromIdx, toIdx) => _remoteList.Children.Move((uint)fromIdx, (uint)toIdx),
+                () => _remoteList.Children.Clear(),
+                () => _remoteList.Children.Add(MakeEmptyPanel(
+                    en ? "No remote rule-sets yet. Enter a rule-set URL above to add one."
+                       : "暂无远程规则集，请在上方输入规则集链接并添加。")),
+                () => _remoteList.Children.Count);
         }
     }
+
+    private static string FormatLocalRuleDesc(LocalRuleRecord lr) {
+        var isText = lr.Mode == "text";
+        var count = isText ? lr.Rules.Count : lr.Values.Count;
+        var preview = isText
+            ? string.Join(" · ", lr.Rules.Take(RuleCardRenderHelper.LocalTextPreviewLimit))
+            : string.Join(" · ", lr.Values.Take(RuleCardRenderHelper.LocalValuePreviewLimit));
+        return $"{(isText ? "RAW" : lr.MatchType.ToUpperInvariant())} → {lr.Target.ToUpperInvariant()} ({count})  ·  {preview}";
+    }
+    private static string FormatRemoteRuleSetDesc(CustomRuleSetMetadata crs, bool en) =>
+        !string.IsNullOrEmpty(crs.Error) ? $"⚠ {crs.Error}"
+            : $"{crs.Target.ToUpperInvariant()} · {(en ? $"{crs.Count} rules" : $"{crs.Count} 条规则")} · {crs.Url}";
 
     private static SplitButton MakeRuleSplit(string label, string name, MenuFlyout menu,
         Func<Control, ProgressRing?, Task> onClick, bool withRing = false) {
@@ -450,15 +485,16 @@ public sealed partial class RulesView : ShellPageBase {
         SetName(b, $"{label} {name}"); b.Click += async (_, _) => await onClick(b, ring);
         return b;
     }
-    private UIElement BuildLocalRuleCard(LocalRuleRecord lr, string lang, bool en) {
-        var (count, ruleId) = (lr.Mode == "text" ? lr.Rules.Count : lr.Values.Count, lr.Id);
+    private LocalRuleCardSlot BuildLocalRuleCard(LocalRuleRecord lr, string lang, bool en) {
+        var ruleId = lr.Id;
+        var editLabel = I18n.T("subs.edit", lang);
         var sw = CreateGuardedToggle(lr.Enabled, en ? $"Enable {lr.Name}" : $"启用 {lr.Name}", _togglingLocalRuleIds, ruleId,
             () => FindLocalRule(ruleId)?.Enabled, async want => {
                 if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
                 if (cur.Enabled == want) return;
                 cur.Enabled = want;
                 await Ctrl.SaveLocalRuleAsync(cur); await ReloadAfterMutationAsync();
-            }, Ctrl);
+            }, Ctrl, out var setToggleOn);
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight, MakeAsyncMenuItem(I18n.T("subs.delete", lang), "\uE74D", Ctrl,
             async () => {
                 if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
@@ -467,16 +503,18 @@ public sealed partial class RulesView : ShellPageBase {
                     $"Delete custom rule '{cur.Name}' ({curCount} entries)?",
                     $"确定要删除自定义规则「{cur.Name}」（共 {curCount} 条）吗？", () => Ctrl.RemoveLocalRuleAsync(ruleId));
             }, danger: true));
-        var splitEdit = MakeRuleSplit(I18n.T("subs.edit", lang), lr.Name, menu, (b, _) => RunSafe(async () => {
+        var splitEdit = MakeRuleSplit(editLabel, lr.Name, menu, (b, _) => RunSafe(async () => {
             if (FindLocalRule(ruleId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
             await AD.ShowLocalRuleDialogAsync(XamlRoot, Ctrl, cur); await ReloadAfterMutationAsync();
         }, b));
-        var preview = lr.Mode == "text" ? string.Join(" · ", lr.Rules.Take(3)) : string.Join(" · ", lr.Values.Take(4));
-        var desc = $"{(lr.Mode == "text" ? "RAW" : lr.MatchType.ToUpperInvariant())} → {lr.Target.ToUpperInvariant()} ({count})  ·  {preview}";
-        return MakeSettingsCard(lr.MatchType == "process_name" ? "\uECAA" : "\uE8A5", lr.Name, desc, HStack(12, sw, splitEdit), out _, out _);
+        var desc = FormatLocalRuleDesc(lr);
+        var card = MakeSettingsCard(lr.MatchType == "process_name" ? "\uECAA" : "\uE8A5", lr.Name, desc,
+            HStack(12, sw, splitEdit), out var iconBlock, out var titleBlock, out var descBlock);
+        return new(card, iconBlock, titleBlock, descBlock, sw, setToggleOn, splitEdit, editLabel, en);
     }
-    private UIElement BuildRemoteRuleSetCard(CustomRuleSetMetadata crs, string lang, bool en) {
+    private RemoteRuleSetCardSlot BuildRemoteRuleSetCard(CustomRuleSetMetadata crs, string lang, bool en) {
         var crsId = crs.Id;
+        var syncLabel = en ? "Sync" : "更新";
         var menu = MakeFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight,
             MakeAsyncMenuItem(I18n.T("subs.edit", lang), "\uE70F", Ctrl, async () => {
                 if (FindRemoteRuleSet(crsId) is not { } cur) { await ReloadAfterMutationAsync(); return; }
@@ -488,14 +526,49 @@ public sealed partial class RulesView : ShellPageBase {
                     $"Delete remote rule-set '{cur.Name}'?", $"确定要删除远程规则集「{cur.Name}」吗？",
                     () => Ctrl.RemoveRemoteRuleSetAsync(crsId));
             }, danger: true));
-        var splitSync = MakeRuleSplit(en ? "Sync" : "更新", crs.Name, menu, (b, ring) => RunSafe(async () => {
+        var splitSync = MakeRuleSplit(syncLabel, crs.Name, menu, (b, ring) => RunSafe(async () => {
             await Ctrl.RefreshRemoteRuleSetAsync(crsId); await ReloadAfterMutationAsync();
         }, b, ring), withRing: true);
-        var desc = !string.IsNullOrEmpty(crs.Error) ? $"⚠ {crs.Error}"
-            : $"{crs.Target.ToUpperInvariant()} · {(en ? $"{crs.Count} rules" : $"{crs.Count} 条规则")} · {crs.Url}";
-        FrameworkElement right = crs.Enabled ? splitSync : HStack(8, MakeBadge(en ? "Disabled" : "已停用"), splitSync);
-        var card = MakeSettingsCard("\uE753", crs.Name, desc, right, out _, out _);
-        if (!crs.Enabled) card.Opacity = 0.65; return card;
+        var desc = FormatRemoteRuleSetDesc(crs, en);
+        var disabledBadge = MakeBadge(en ? "Disabled" : "已停用");
+        SetVis(disabledBadge, !crs.Enabled);
+        var card = MakeSettingsCard("\uE753", crs.Name, desc, HStack(8, disabledBadge, splitSync), out var titleBlock, out var descBlock);
+        card.Opacity = crs.Enabled ? 1.0 : 0.65;
+        return new(card, titleBlock, descBlock, disabledBadge, splitSync, syncLabel, en);
+    }
+
+    private sealed class LocalRuleCardSlot(
+        Border card, FontIcon icon, TextBlock titleBlock, TextBlock descBlock,
+        ToggleSwitch toggle, Action<bool> setToggleOn, SplitButton splitEdit, string editLabel, bool en) {
+        public Border Card { get; } = card;
+        public void Update(LocalRuleRecord lr) {
+            var glyph = lr.MatchType == "process_name" ? "\uECAA" : "\uE8A5";
+            if (!Eq(icon.Glyph, glyph)) icon.Glyph = glyph;
+            var desc = FormatLocalRuleDesc(lr);
+            SetText(titleBlock, lr.Name);
+            SetText(descBlock, desc);
+            SetVis(descBlock, !string.IsNullOrEmpty(desc));
+            SetA11y(toggle, en ? $"Enable {lr.Name}" : $"启用 {lr.Name}");
+            AP.SetHelpText(toggle, desc);
+            SetName(splitEdit, $"{editLabel} {lr.Name}");
+            if (toggle.IsOn != lr.Enabled) setToggleOn(lr.Enabled);
+        }
+    }
+
+    private sealed class RemoteRuleSetCardSlot(
+        Border card, TextBlock titleBlock, TextBlock descBlock,
+        FrameworkElement disabledBadge, SplitButton splitSync, string syncLabel, bool en) {
+        public Border Card { get; } = card;
+        public void Update(CustomRuleSetMetadata crs) {
+            var desc = FormatRemoteRuleSetDesc(crs, en);
+            SetText(titleBlock, crs.Name);
+            SetText(descBlock, desc);
+            SetVis(descBlock, !string.IsNullOrEmpty(desc));
+            SetVis(disabledBadge, !crs.Enabled);
+            Card.Opacity = crs.Enabled ? 1.0 : 0.65;
+            SetName(splitSync, $"{syncLabel} {crs.Name}");
+            AP.SetHelpText(splitSync, desc);
+        }
     }
 
     private static RuleDisplayItem ParseRawRuleLine(int idx, string raw) => LiveRuleLoader.ParseRawRuleLine(idx, raw);

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -6,6 +8,7 @@ using System.Text;
 using Dart.Core.Converter;
 using Dart.Core.Models;
 using Dart.Core.Parsers;
+using Dart.Core.Storage;
 using static Dart.Core.Models.Rt;
 
 namespace Dart.Core.Runtime;
@@ -39,6 +42,37 @@ public abstract class MutationServiceBase {
     protected void EndTxLog(
         long txId, string operation, OperationResultStatus status, long elapsedMs, string? detail = null) =>
         _host?.EndTxLog(txId, operation, status, elapsedMs, detail);
+
+    [DoesNotReturn]
+    protected static void ThrowRefreshCommitFailure(
+        RefreshCommitStatus status, string entityLabel, string lane, CancellationToken ct) =>
+        throw status switch {
+            RefreshCommitStatus.Deleted or RefreshCommitStatus.Replaced =>
+                new KeyNotFoundException($"{entityLabel} was deleted or replaced during update."),
+            RefreshCommitStatus.SourceChanged or RefreshCommitStatus.ContentSuperseded =>
+                new OperationSupersededException(lane, ct),
+            _ => new InvalidOperationException($"{entityLabel} refresh commit failed ({status}).")
+        };
+
+    protected async Task<T> RunRefreshWithTxLogAsync<T>(string operation, string resourceId, Func<Task<T>> work) {
+        var (txId, sw) = (BeginTxLog(operation, resourceId), Stopwatch.StartNew());
+        try {
+            var result = await CA(work());
+            EndTxLog(txId, operation, OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
+            return result;
+        } catch (OperationSupersededException ex) {
+            EndTxLog(txId, operation, OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
+            throw;
+        } catch (OperationCanceledException ex) {
+            EndTxLog(txId, operation, OperationResultStatus.Cancelled, sw.ElapsedMilliseconds, ex.Message);
+            throw;
+        } catch (Exception ex) {
+            EndTxLog(txId, operation,
+                ex is OperationRecoveryException ore ? ore.Status : OperationResultStatus.FailedWithoutChange,
+                sw.ElapsedMilliseconds, ex.Message);
+            throw;
+        }
+    }
 }
 
 public enum CoreRuntimeState { Stopped, Starting, Running, Reloading, Restarting, Stopping, Recovering, Faulted }

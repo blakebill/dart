@@ -250,71 +250,54 @@ public sealed class SubscriptionNodeService(
     private async Task<(ProfileUpdateSummary Summary, DeferredRefreshMutation Mutation)> RefreshSubscriptionCoreAsync(
         string id, bool applyImmediately, bool trimOnExit, CancellationToken ct) {
         if (Blank(id)) throw new KeyNotFoundException("Subscription not found.");
-        var (txId, sw) = (BeginTxLog("RefreshSubscription", id), Stopwatch.StartNew());
         using var linkedCts = RegisterSubscriptionRefresh(id, ct);
         var rct = linkedCts.Token;
         try {
-            if (!_store.TryBeginSubscriptionRefresh(id, NowMs(), out var ticket))
-                throw new KeyNotFoundException("Subscription not found.");
-            if (Blank(ticket.Url))
-                throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
-            var port = RunningProxyPort;
-            var (primaryPort, fallbackPort) = (ticket.UpdateViaProxy ? port : 0, ticket.UpdateViaProxy ? 0 : port);
-            var fetched = _hooks.FetchSubscriptionAsync != null
-                ? await CA(_hooks.FetchSubscriptionAsync(ticket.Url, primaryPort, rct, fallbackPort))
-                : await CA(SubscriptionService.FetchSubscriptionAsync(
-                    ticket.Url, primaryPort, rct, fallbackPort, ticket.PreferredUserAgent, ticket.Format));
-            RequireNodesOrProviders(fetched.Parsed,
-                "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
-            if (!_store.TryCommitSubscriptionRefresh(in ticket, fetched.Parsed, fetched.Raw, fetched.UserInfo,
-                NowMs(), out var status, out var prev, out var saved, fetched.WebPageUrl, fetched.UserAgent)) {
-                throw status switch {
-                    RefreshCommitStatus.Deleted or RefreshCommitStatus.Replaced =>
-                        new KeyNotFoundException("Subscription was deleted or replaced during update."),
-                    RefreshCommitStatus.SourceChanged or RefreshCommitStatus.ContentSuperseded =>
-                        new OperationSupersededException("subscription-refresh", rct),
-                    _ => new InvalidOperationException($"Subscription refresh commit failed ({status}).")
-                };
-            }
-            var summary = ModelFingerprints.ComputeUpdateSummary(prev!, saved!);
-            var dropDiag = fetched.Parsed.Diagnostics.HasDrops ? fetched.Parsed.Diagnostics.Clone("refresh") : null;
-            summary.DropDiagnostics = dropDiag;
-            var affectsRuntime = Eq(_store.ActiveSubId, id);
-            var expectedGen = saved!.ObjectGeneration;
-            var expectedRev = saved.ContentRevision;
-            var rollback = prev!;
-            var mutation = new DeferredRefreshMutation(
-                affectsRuntime,
-                () => _store.TryRollbackSubscriptionContent(id, expectedGen, expectedRev, rollback, out _),
-                OnApplied: async () => {
+            return await CA(RunRefreshWithTxLogAsync("RefreshSubscription", id, async () => {
+                if (!_store.TryBeginSubscriptionRefresh(id, NowMs(), out var ticket))
+                    throw new KeyNotFoundException("Subscription not found.");
+                if (Blank(ticket.Url))
+                    throw new InvalidOperationException("Local profiles do not have a remote URL to update.");
+                var port = RunningProxyPort;
+                var (primaryPort, fallbackPort) = (ticket.UpdateViaProxy ? port : 0, ticket.UpdateViaProxy ? 0 : port);
+                var fetched = _hooks.FetchSubscriptionAsync != null
+                    ? await CA(_hooks.FetchSubscriptionAsync(ticket.Url, primaryPort, rct, fallbackPort))
+                    : await CA(SubscriptionService.FetchSubscriptionAsync(
+                        ticket.Url, primaryPort, rct, fallbackPort, ticket.PreferredUserAgent, ticket.Format));
+                RequireNodesOrProviders(fetched.Parsed,
+                    "Subscription update returned 0 nodes and 0 proxy-providers; kept existing configuration.");
+                if (!_store.TryCommitSubscriptionRefresh(in ticket, fetched.Parsed, fetched.Raw, fetched.UserInfo,
+                    NowMs(), out var status, out var prev, out var saved, fetched.WebPageUrl, fetched.UserAgent)) {
+                    ThrowRefreshCommitFailure(status, "Subscription", "subscription-refresh", rct);
+                }
+                var summary = ModelFingerprints.ComputeUpdateSummary(prev!, saved!);
+                var dropDiag = fetched.Parsed.Diagnostics.HasDrops ? fetched.Parsed.Diagnostics.Clone("refresh") : null;
+                summary.DropDiagnostics = dropDiag;
+                var affectsRuntime = Eq(_store.ActiveSubId, id);
+                var expectedGen = saved!.ObjectGeneration;
+                var expectedRev = saved.ContentRevision;
+                var rollback = prev!;
+                var mutation = new DeferredRefreshMutation(
+                    affectsRuntime,
+                    () => _store.TryRollbackSubscriptionContent(id, expectedGen, expectedRev, rollback, out _),
+                    OnApplied: async () => {
+                        _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
+                        if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen)
+                            await CA(_history.SaveAsync(rollback, CancellationToken.None));
+                    },
+                    OnCommittedWithoutReload: async () => {
+                        _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
+                        if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen
+                            && m.ContentRevision == expectedRev)
+                            await CA(_history.SaveAsync(rollback, CancellationToken.None));
+                    });
+                if (applyImmediately) {
+                    var wasRun = affectsRuntime && _runtime.ActiveOrIntended;
+                    await CA(ApplySubMutationOrRollbackAsync(id, expectedGen, expectedRev, rollback, wasRun, rct));
                     _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
-                    if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen)
-                        await CA(_history.SaveAsync(rollback, CancellationToken.None));
-                },
-                OnCommittedWithoutReload: async () => {
-                    _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
-                    if (_store.GetSubscriptionMetadata(id) is { } m && m.ObjectGeneration == expectedGen
-                        && m.ContentRevision == expectedRev)
-                        await CA(_history.SaveAsync(rollback, CancellationToken.None));
-                });
-            if (applyImmediately) {
-                var wasRun = affectsRuntime && _runtime.ActiveOrIntended;
-                await CA(ApplySubMutationOrRollbackAsync(id, expectedGen, expectedRev, rollback, wasRun, rct));
-                _hooks.RecordProfileDropDiagnostics?.Invoke(id, dropDiag);
-            }
-            EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Succeeded, sw.ElapsedMilliseconds);
-            return (summary, mutation);
-        } catch (OperationSupersededException ex) {
-            EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Superseded, sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        } catch (OperationCanceledException ex) {
-            EndTxLog(txId, "RefreshSubscription", OperationResultStatus.Cancelled, sw.ElapsedMilliseconds, ex.Message);
-            throw;
-        } catch (Exception ex) {
-            EndTxLog(txId, "RefreshSubscription",
-                ex is OperationRecoveryException ore ? ore.Status : OperationResultStatus.FailedWithoutChange,
-                sw.ElapsedMilliseconds, ex.Message);
-            throw;
+                }
+                return (summary, mutation);
+            }));
         } finally {
             UnregisterSubscriptionRefresh(id, linkedCts);
             if (trimOnExit) TrimIfDeepSleep(true);

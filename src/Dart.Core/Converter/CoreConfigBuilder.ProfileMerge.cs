@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Dart.Core.Models;
@@ -18,7 +19,34 @@ public sealed class ProfileMergeOverlay {
     public HashSet<string>? OverrideGroupNames { get; init; }
 }
 
+internal sealed class ParsedProfileMergeLayer {
+    public List<ProxyNode>? ReplaceProxies { get; init; }
+    public List<ProxyNode>? PrependProxies { get; init; }
+    public List<ProxyNode>? AppendProxies { get; init; }
+    public List<PolicyGroup>? ReplaceProxyGroups { get; init; }
+    public List<PolicyGroup>? PrependProxyGroups { get; init; }
+    public List<PolicyGroup>? AppendProxyGroups { get; init; }
+    public List<string>? ReplaceRules { get; init; }
+    public List<string>? PrependRules { get; init; }
+    public List<string>? AppendRules { get; init; }
+    public Dictionary<string, List<string>>? Hosts { get; init; }
+    public JsonElement? Dns { get; init; }
+    public JsonElement? Sniffer { get; init; }
+    public JsonElement? ProxyProviders { get; init; }
+    public JsonElement? RuleProviders { get; init; }
+}
+
 public static partial class CoreConfigBuilder {
+    private sealed record CachedProfileMergeLayer(string RawYaml, ParsedProfileMergeLayer? Layer);
+    private static CachedProfileMergeLayer? _cachedGlobalProfileMerge;
+    private static CachedProfileMergeLayer? _cachedProfileOverrideMerge;
+    private static readonly ConditionalWeakTable<JsonDocument, ParsedProfileMergeLayer> PreParsedProfileMergeLayers = new();
+
+    internal static void ClearProfileMergeLayerCachesForTest() {
+        Volatile.Write(ref _cachedGlobalProfileMerge, null);
+        Volatile.Write(ref _cachedProfileOverrideMerge, null);
+    }
+
     private static readonly FrozenSet<string> AllowedOverrideGroupTypes = WordSet(
         "select selector url-test urltest fallback load-balance relay");
     private static readonly FrozenSet<string> BuiltinRuleTargets = WordSet(
@@ -87,7 +115,8 @@ public static partial class CoreConfigBuilder {
         if (doc == null) return (null, null);
 
         try {
-            ValidateProfileMergeRootElement(doc.RootElement, isEn);
+            var layer = ValidateAndCompileProfileMergeLayer(doc.RootElement, isEn);
+            PreParsedProfileMergeLayers.AddOrUpdate(doc, layer);
             return (normalized, doc);
         } catch {
             doc.Dispose();
@@ -95,18 +124,50 @@ public static partial class CoreConfigBuilder {
         }
     }
 
-    private static void ValidateProfileMergeRootElement(JsonElement root, bool isEn) {
+    private static ParsedProfileMergeLayer? GetOrParseProfileMergeLayer(
+        ref CachedProfileMergeLayer? cacheSlot, string rawYaml, bool isEn,
+        string sizeLimitEn, string sizeLimitZh, string labelEn, string labelZh) {
+        var cached = Volatile.Read(ref cacheSlot);
+        if (cached != null && Eq(cached.RawYaml, rawYaml)) return cached.Layer;
+
+        var normalized = SubscriptionService.NormalizeEditorLineEndings(rawYaml).Trim();
+        if (normalized.Length == 0) {
+            Volatile.Write(ref cacheSlot, new CachedProfileMergeLayer(rawYaml, null));
+            return null;
+        }
+        string Err(string en, string zh) => isEn ? en : zh;
+        if (normalized.Length > MaxMainConfigYamlChars)
+            throw new InvalidDataException(Err(sizeLimitEn, sizeLimitZh));
+
+        ParsedProfileMergeLayer? layer;
+        using (var doc = ParseRestrictedYamlToJsonDoc(normalized, isEn, labelEn, labelZh, allowEmptyDocument: true)) {
+            layer = doc != null ? ValidateAndCompileProfileMergeLayer(doc.RootElement, isEn) : null;
+        }
+        Volatile.Write(ref cacheSlot, new CachedProfileMergeLayer(rawYaml, layer));
+        return layer;
+    }
+
+    private static ParsedProfileMergeLayer ResolvePreParsedProfileMergeLayer(JsonDocument doc) =>
+        PreParsedProfileMergeLayers.TryGetValue(doc, out var compiled)
+            ? compiled
+            : CompileUnvalidatedProfileMergeLayer(doc.RootElement);
+
+    private static ParsedProfileMergeLayer ValidateAndCompileProfileMergeLayer(JsonElement root, bool isEn) {
         string Err(string en, string zh) => isEn ? en : zh;
         var rootMap = BuildValidatedRootMap(
             root, isEn, "override YAML", "覆写配置", rejectManagedSections: false);
 
         ValidateRuleStringLists(rootMap, isEn);
 
+        List<ProxyNode>? prependProxies = null;
+        List<ProxyNode>? replaceProxies = null;
+        List<ProxyNode>? appendProxies = null;
         foreach (var pk in (ReadOnlySpan<string>)["prepend-proxies", "proxies", "append-proxies"]) {
             if (!TryGetNonNull(rootMap, pk, out var pEl)) continue;
             if (pEl.ValueKind != JK.Array)
                 throw new InvalidDataException(Err($"{pk} must be a YAML sequence of proxy mappings.",
                     $"{pk} 必须是节点映射对象列表。"));
+            List<ProxyNode> list = new(pEl.GetArrayLength());
             var idx = 0;
             foreach (var item in pEl.EnumerateArray()) {
                 idx++;
@@ -118,14 +179,22 @@ public static partial class CoreConfigBuilder {
                     throw new InvalidDataException(Err(
                         $"{pk}[{idx}] must define a valid proxy with name, type, server, and port (1-65535).",
                         $"{pk}[{idx}] 必须包含有效的 name、type、server 与 port（1–65535）。"));
+                list.Add(DetachProxyNodeJson(hydrated));
             }
+            if (pk == "proxies") replaceProxies = list;
+            else if (pk == "prepend-proxies" && list.Count > 0) prependProxies = list;
+            else if (pk == "append-proxies" && list.Count > 0) appendProxies = list;
         }
 
+        List<PolicyGroup>? prependGroups = null;
+        List<PolicyGroup>? replaceGroups = null;
+        List<PolicyGroup>? appendGroups = null;
         foreach (var gk in (ReadOnlySpan<string>)["prepend-proxy-groups", "proxy-groups", "append-proxy-groups"]) {
             if (!TryGetNonNull(rootMap, gk, out var gEl)) continue;
             if (gEl.ValueKind != JK.Array)
                 throw new InvalidDataException(Err($"{gk} must be a YAML sequence of proxy-group mappings.",
                     $"{gk} 必须是策略组映射对象列表。"));
+            List<PolicyGroup> list = new(gEl.GetArrayLength());
             var idx = 0;
             foreach (var item in gEl.EnumerateArray()) {
                 idx++;
@@ -159,7 +228,12 @@ public static partial class CoreConfigBuilder {
                             throw new InvalidDataException(Err($"{gk} '{name}'.use entries must be non-empty strings.",
                                 $"{gk}「{name}」的 use 列表项必须为非空字符串。"));
                 }
+                var group = ClashYamlParser.ParsePolicyGroupFromElement(item);
+                if (!string.IsNullOrWhiteSpace(group.Name)) list.Add(group);
             }
+            if (gk == "proxy-groups") replaceGroups = list;
+            else if (gk == "prepend-proxy-groups" && list.Count > 0) prependGroups = list;
+            else if (gk == "append-proxy-groups" && list.Count > 0) appendGroups = list;
         }
 
         ValidateHostsMapping(rootMap, isEn);
@@ -175,6 +249,69 @@ public static partial class CoreConfigBuilder {
                         $"{pk} entry '{pp.Name}' must be a YAML mapping.",
                         $"{pk} 项 “{pp.Name}” 必须是 YAML 键值映射。"));
         }
+
+        return BuildCompiledLayerFromMap(rootMap, replaceProxies, prependProxies, appendProxies, replaceGroups, prependGroups, appendGroups);
+    }
+
+    private static ParsedProfileMergeLayer CompileUnvalidatedProfileMergeLayer(JsonElement root) {
+        Dictionary<string, JsonElement> map = new(CiCmp);
+        foreach (var (k, v) in DedupeJsonProps(root)) map[k.Trim()] = v;
+
+        List<ProxyNode>? replaceProxies = TryGetNonNull(map, "proxies", out var repProxEl) && repProxEl.ValueKind == JK.Array
+            ? ParseOverrideProxies(repProxEl) : null;
+        List<ProxyNode>? prependProxies = TryGetNonNull(map, "prepend-proxies", out var preProxEl) && preProxEl.ValueKind == JK.Array
+            && ParseOverrideProxies(preProxEl) is { Count: > 0 } preP ? preP : null;
+        List<ProxyNode>? appendProxies = TryGetNonNull(map, "append-proxies", out var appProxEl) && appProxEl.ValueKind == JK.Array
+            && ParseOverrideProxies(appProxEl) is { Count: > 0 } appP ? appP : null;
+
+        List<PolicyGroup>? replaceGroups = TryGetNonNull(map, "proxy-groups", out var repGrpEl) && repGrpEl.ValueKind == JK.Array
+            ? ParseOverrideGroups(repGrpEl) : null;
+        List<PolicyGroup>? prependGroups = TryGetNonNull(map, "prepend-proxy-groups", out var preGrpEl) && preGrpEl.ValueKind == JK.Array
+            && ParseOverrideGroups(preGrpEl) is { Count: > 0 } preG ? preG : null;
+        List<PolicyGroup>? appendGroups = TryGetNonNull(map, "append-proxy-groups", out var appGrpEl) && appGrpEl.ValueKind == JK.Array
+            && ParseOverrideGroups(appGrpEl) is { Count: > 0 } appG ? appG : null;
+
+        return BuildCompiledLayerFromMap(map, replaceProxies, prependProxies, appendProxies, replaceGroups, prependGroups, appendGroups);
+    }
+
+    private static ParsedProfileMergeLayer BuildCompiledLayerFromMap(
+        Dictionary<string, JsonElement> map,
+        List<ProxyNode>? replaceProxies, List<ProxyNode>? prependProxies, List<ProxyNode>? appendProxies,
+        List<PolicyGroup>? replaceGroups, List<PolicyGroup>? prependGroups, List<PolicyGroup>? appendGroups) {
+        List<string>? replaceRules = TryGetNonNull(map, "rules", out var repRulesEl) && repRulesEl.ValueKind == JK.Array
+            ? ExtractNonEmptyStringList(repRulesEl) : null;
+        List<string>? prependRules = TryGetNonNull(map, "prepend-rules", out var preRulesEl) && preRulesEl.ValueKind == JK.Array
+            && ExtractNonEmptyStringList(preRulesEl) is { Count: > 0 } preR ? preR : null;
+        List<string>? appendRules = TryGetNonNull(map, "append-rules", out var appRulesEl) && appRulesEl.ValueKind == JK.Array
+            && ExtractNonEmptyStringList(appRulesEl) is { Count: > 0 } appR ? appR : null;
+
+        Dictionary<string, List<string>>? hosts = null;
+        if (TryGetObj(map, "hosts") is { } hEl) {
+            foreach (var (hk, hv) in DedupeJsonProps(hEl)) {
+                if (CleanToken(hk, 512) is not { } ck) continue;
+                List<string>? vals = hv.ValueKind == JK.String && CleanToken(hv.GetString(), 1024) is { } sv ? [sv]
+                    : hv.ValueKind == JK.Array && ExtractNonEmptyStringList(hv) is { Count: > 0 } lv ? lv : null;
+                if (vals == null) continue;
+                (hosts ??= new(CiCmp))[ck] = vals;
+            }
+        }
+
+        return new ParsedProfileMergeLayer {
+            ReplaceProxies = replaceProxies,
+            PrependProxies = prependProxies,
+            AppendProxies = appendProxies,
+            ReplaceProxyGroups = replaceGroups,
+            PrependProxyGroups = prependGroups,
+            AppendProxyGroups = appendGroups,
+            ReplaceRules = replaceRules,
+            PrependRules = prependRules,
+            AppendRules = appendRules,
+            Hosts = hosts,
+            Dns = TryGetObj(map, "dns")?.Clone(),
+            Sniffer = TryGetObj(map, "sniffer")?.Clone(),
+            ProxyProviders = TryGetObj(map, "proxy-providers")?.Clone(),
+            RuleProviders = TryGetObj(map, "rule-providers")?.Clone()
+        };
     }
 
     public static (HydratedSubscription Profile, ProfileMergeOverlay? Overlay) ApplyProfileMergeLayers(
@@ -186,193 +323,190 @@ public static partial class CoreConfigBuilder {
         var hasProfile = preParsedProfileDoc != null || !string.IsNullOrWhiteSpace(profileOverrideYaml);
         if (!hasGlobal && !hasProfile) return (baseProfile, null);
 
-        JsonDocument? ownedGlobalDoc = null;
-        JsonDocument? ownedProfileDoc = null;
-        try {
-            var globalDoc = preParsedGlobalDoc;
-            if (globalDoc == null && !string.IsNullOrWhiteSpace(globalMergeYaml)) {
-                (_, ownedGlobalDoc) = ParseAndValidateProfileMergeYaml(
-                    globalMergeYaml, isEn,
+        ParsedProfileMergeLayer? globalLayer = preParsedGlobalDoc != null
+            ? ResolvePreParsedProfileMergeLayer(preParsedGlobalDoc)
+            : !string.IsNullOrWhiteSpace(globalMergeYaml)
+                ? GetOrParseProfileMergeLayer(
+                    ref _cachedGlobalProfileMerge, globalMergeYaml, isEn,
                     "Global profile merge YAML exceeds the 512 KB size limit.",
                     "全局配置覆写 YAML 大小超过 512 KB 限制。",
-                    "global profile merge YAML", "全局配置覆写");
-                globalDoc = ownedGlobalDoc;
-            }
-            var profileDoc = preParsedProfileDoc;
-            if (profileDoc == null && !string.IsNullOrWhiteSpace(profileOverrideYaml)) {
-                (_, ownedProfileDoc) = ParseAndValidateProfileMergeYaml(
-                    profileOverrideYaml, isEn,
+                    "global profile merge YAML", "全局配置覆写")
+                : null;
+        ParsedProfileMergeLayer? profileLayer = preParsedProfileDoc != null
+            ? ResolvePreParsedProfileMergeLayer(preParsedProfileDoc)
+            : !string.IsNullOrWhiteSpace(profileOverrideYaml)
+                ? GetOrParseProfileMergeLayer(
+                    ref _cachedProfileOverrideMerge, profileOverrideYaml, isEn,
                     "Profile override YAML exceeds the 512 KB size limit.",
                     "单配置覆写 YAML 大小超过 512 KB 限制。",
-                    "profile override YAML", "单配置覆写");
-                profileDoc = ownedProfileDoc;
+                    "profile override YAML", "单配置覆写")
+                : null;
+        if (globalLayer == null && profileLayer == null) return (baseProfile, null);
+
+        var merged = baseProfile.ShallowCopy(includeRaw: false);
+        var proxyProvidersCloned = false;
+        var ruleProvidersCloned = false;
+        var hostsCloned = false;
+        JsonElement? mergedDns = null;
+        JsonElement? mergedSniffer = null;
+        Dictionary<string, List<string>>? overrideHosts = null;
+        List<string> overridePrependRules = [];
+        List<string> overrideAppendRules = [];
+        HashSet<string> overrideGroupNames = new(OrdCmp);
+        List<string> addedRulesForValidation = [];
+        List<PolicyGroup> addedGroupsForValidation = [];
+
+        void ApplyLayer(ParsedProfileMergeLayer layer) {
+            // 1. Proxies: proxies (replace), prepend-proxies, append-proxies
+            if (layer.ReplaceProxies != null) {
+                merged.Nodes = CloneProxyNodes(layer.ReplaceProxies);
             }
-            if (globalDoc == null && profileDoc == null) return (baseProfile, null);
+            if (layer.PrependProxies is { Count: > 0 } preRaw) {
+                var pre = CloneProxyNodes(preRaw);
+                HashSet<string> names = new(pre.Select(static n => n.Name), OrdCmp);
+                merged.Nodes = [.. pre, .. merged.Nodes.Where(n => !names.Contains(n.Name))];
+            }
+            if (layer.AppendProxies is { Count: > 0 } appRaw) {
+                var app = CloneProxyNodes(appRaw);
+                HashSet<string> names = new(app.Select(static n => n.Name), OrdCmp);
+                merged.Nodes = [.. merged.Nodes.Where(n => !names.Contains(n.Name)), .. app];
+            }
 
-            var merged = baseProfile.ShallowCopy(includeRaw: false);
-            var proxyProvidersCloned = false;
-            var ruleProvidersCloned = false;
-            var hostsCloned = false;
-            JsonElement? mergedDns = null;
-            JsonElement? mergedSniffer = null;
-            Dictionary<string, List<string>>? overrideHosts = null;
-            List<string> overridePrependRules = [];
-            List<string> overrideAppendRules = [];
-            HashSet<string> overrideGroupNames = new(OrdCmp);
-            List<string> addedRulesForValidation = [];
-            List<PolicyGroup> addedGroupsForValidation = [];
+            // 2. Proxy providers (recursive map merge)
+            if (layer.ProxyProviders is { } ppEl) {
+                if (!proxyProvidersCloned) {
+                    merged.ClashProxyProviders = ModelCloneHelpers.CloneDict(merged.ClashProxyProviders, static v => new(v, OrdCmp));
+                    proxyProvidersCloned = true;
+                }
+                foreach (var (pk, pv) in DedupeJsonProps(ppEl)) {
+                    var name = pk.Trim();
+                    if (string.IsNullOrWhiteSpace(name) || pv.ValueKind != JK.Object) continue;
+                    if (merged.ClashProxyProviders.TryGetValue(name, out var existingDict)) {
+                        merged.ClashProxyProviders[name] = DeepMergeJsonDict(existingDict, pv);
+                    } else {
+                        merged.ClashProxyProviders[name] = CloneObjectToDict(pv);
+                    }
+                }
+                merged.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(merged.ClashProxyProviders);
+            }
 
-            void ApplyLayer(JsonElement root) {
-                Dictionary<string, JsonElement> map = new(CiCmp);
-                foreach (var (k, v) in DedupeJsonProps(root)) map[k.Trim()] = v;
+            // 3. Proxy groups: proxy-groups (replace), prepend-proxy-groups, append-proxy-groups
+            if (layer.ReplaceProxyGroups != null) {
+                var rep = ClonePolicyGroups(layer.ReplaceProxyGroups);
+                merged.PolicyGroups = rep;
+                foreach (var g in rep) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
+            }
+            if (layer.PrependProxyGroups is { Count: > 0 } preGrpRaw) {
+                var pre = ClonePolicyGroups(preGrpRaw);
+                HashSet<string> names = new(pre.Select(static g => g.Name), OrdCmp);
+                merged.PolicyGroups = [.. pre, .. merged.PolicyGroups.Where(g => !names.Contains(g.Name))];
+                foreach (var g in pre) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
+            }
+            if (layer.AppendProxyGroups is { Count: > 0 } appGrpRaw) {
+                var app = ClonePolicyGroups(appGrpRaw);
+                HashSet<string> names = new(app.Select(static g => g.Name), OrdCmp);
+                merged.PolicyGroups = [.. merged.PolicyGroups.Where(g => !names.Contains(g.Name)), .. app];
+                foreach (var g in app) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
+            }
 
-                // 1. Proxies: proxies (replace), prepend-proxies, append-proxies
-                if (TryGetNonNull(map, "proxies", out var repProxEl) && repProxEl.ValueKind == JK.Array) {
-                    merged.Nodes = ParseOverrideProxies(repProxEl);
+            // 4. Rule providers (recursive map merge)
+            if (layer.RuleProviders is { } rpEl) {
+                if (!ruleProvidersCloned) {
+                    merged.ClashRuleProviders = ModelCloneHelpers.CloneDict(merged.ClashRuleProviders, static v => v.Clone());
+                    ruleProvidersCloned = true;
                 }
-                if (TryGetNonNull(map, "prepend-proxies", out var preProxEl) && preProxEl.ValueKind == JK.Array) {
-                    var pre = ParseOverrideProxies(preProxEl);
-                    if (pre.Count > 0) {
-                        HashSet<string> names = new(pre.Select(static n => n.Name), OrdCmp);
-                        merged.Nodes = [.. pre, .. merged.Nodes.Where(n => !names.Contains(n.Name))];
-                    }
-                }
-                if (TryGetNonNull(map, "append-proxies", out var appProxEl) && appProxEl.ValueKind == JK.Array) {
-                    var app = ParseOverrideProxies(appProxEl);
-                    if (app.Count > 0) {
-                        HashSet<string> names = new(app.Select(static n => n.Name), OrdCmp);
-                        merged.Nodes = [.. merged.Nodes.Where(n => !names.Contains(n.Name)), .. app];
-                    }
-                }
-
-                // 2. Proxy providers (recursive map merge)
-                if (TryGetObj(map, "proxy-providers") is { } ppEl) {
-                    if (!proxyProvidersCloned) {
-                        merged.ClashProxyProviders = ModelCloneHelpers.CloneDict(merged.ClashProxyProviders, static v => new(v, OrdCmp));
-                        proxyProvidersCloned = true;
-                    }
-                    foreach (var (pk, pv) in DedupeJsonProps(ppEl)) {
-                        var name = pk.Trim();
-                        if (string.IsNullOrWhiteSpace(name) || pv.ValueKind != JK.Object) continue;
-                        if (merged.ClashProxyProviders.TryGetValue(name, out var existingDict)) {
-                            merged.ClashProxyProviders[name] = DeepMergeJsonDict(existingDict, pv);
-                        } else {
-                            merged.ClashProxyProviders[name] = CloneObjectToDict(pv);
-                        }
-                    }
-                    merged.ClashProxyProviders = ProxyProviderValidator.NormalizeProxyProviders(merged.ClashProxyProviders);
-                }
-
-                // 3. Proxy groups: proxy-groups (replace), prepend-proxy-groups, append-proxy-groups
-                if (TryGetNonNull(map, "proxy-groups", out var repGrpEl) && repGrpEl.ValueKind == JK.Array) {
-                    var rep = ParseOverrideGroups(repGrpEl);
-                    merged.PolicyGroups = rep;
-                    foreach (var g in rep) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
-                }
-                if (TryGetNonNull(map, "prepend-proxy-groups", out var preGrpEl) && preGrpEl.ValueKind == JK.Array) {
-                    var pre = ParseOverrideGroups(preGrpEl);
-                    if (pre.Count > 0) {
-                        HashSet<string> names = new(pre.Select(static g => g.Name), OrdCmp);
-                        merged.PolicyGroups = [.. pre, .. merged.PolicyGroups.Where(g => !names.Contains(g.Name))];
-                        foreach (var g in pre) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
-                    }
-                }
-                if (TryGetNonNull(map, "append-proxy-groups", out var appGrpEl) && appGrpEl.ValueKind == JK.Array) {
-                    var app = ParseOverrideGroups(appGrpEl);
-                    if (app.Count > 0) {
-                        HashSet<string> names = new(app.Select(static g => g.Name), OrdCmp);
-                        merged.PolicyGroups = [.. merged.PolicyGroups.Where(g => !names.Contains(g.Name)), .. app];
-                        foreach (var g in app) { overrideGroupNames.Add(g.Name); addedGroupsForValidation.Add(g); }
-                    }
-                }
-
-                // 4. Rule providers (recursive map merge)
-                if (TryGetObj(map, "rule-providers") is { } rpEl) {
-                    if (!ruleProvidersCloned) {
-                        merged.ClashRuleProviders = ModelCloneHelpers.CloneDict(merged.ClashRuleProviders, static v => v.Clone());
-                        ruleProvidersCloned = true;
-                    }
-                    foreach (var (rk, rv) in DedupeJsonProps(rpEl)) {
-                        var name = rk.Trim();
-                        if (string.IsNullOrWhiteSpace(name) || rv.ValueKind != JK.Object) continue;
-                        merged.ClashRuleProviders.TryGetValue(name, out var existing);
-                        merged.ClashRuleProviders[name] = ClashYamlParser.ParseRuleProviderFromElement(rv, existing);
-                    }
-                }
-
-                // 5. Rules: rules (replace), prepend-rules, append-rules
-                if (TryGetNonNull(map, "rules", out var repRulesEl) && repRulesEl.ValueKind == JK.Array) {
-                    var rep = ExtractNonEmptyStringList(repRulesEl);
-                    merged.ClashRules = [.. rep];
-                    addedRulesForValidation.AddRange(rep);
-                }
-                if (TryGetNonNull(map, "prepend-rules", out var preRulesEl) && preRulesEl.ValueKind == JK.Array) {
-                    var pre = ExtractNonEmptyStringList(preRulesEl);
-                    if (pre.Count > 0) {
-                        merged.ClashRules = [.. pre, .. merged.ClashRules];
-                        overridePrependRules = [.. pre, .. overridePrependRules];
-                        addedRulesForValidation.AddRange(pre);
-                    }
-                }
-                if (TryGetNonNull(map, "append-rules", out var appRulesEl) && appRulesEl.ValueKind == JK.Array) {
-                    var app = ExtractNonEmptyStringList(appRulesEl);
-                    if (app.Count > 0) {
-                        merged.ClashRules = [.. merged.ClashRules, .. app];
-                        overrideAppendRules.AddRange(app);
-                        addedRulesForValidation.AddRange(app);
-                    }
-                }
-
-                // 6. Hosts (recursive / key-level map merge)
-                if (TryGetObj(map, "hosts") is { } hEl) {
-                    if (!hostsCloned) {
-                        merged.ClashHosts = ModelCloneHelpers.CloneStringListDict(merged.ClashHosts);
-                        hostsCloned = true;
-                    }
-                    overrideHosts ??= new(CiCmp);
-                    foreach (var (hk, hv) in DedupeJsonProps(hEl)) {
-                        if (CleanToken(hk, 512) is not { } ck) continue;
-                        List<string>? vals = hv.ValueKind == JK.String && CleanToken(hv.GetString(), 1024) is { } sv ? [sv]
-                            : hv.ValueKind == JK.Array && ExtractNonEmptyStringList(hv) is { Count: > 0 } lv ? lv : null;
-                        if (vals == null) continue;
-                        overrideHosts[ck] = vals;
-                        merged.ClashHosts[ck] = vals;
-                    }
-                }
-
-                // 7. DNS (recursive map merge)
-                if (TryGetObj(map, "dns") is { } dnsEl) {
-                    mergedDns = mergedDns.HasValue ? DeepMergeJsonObjects(mergedDns.Value, dnsEl) : dnsEl.Clone();
-                }
-
-                // 8. Sniffer (recursive map merge)
-                if (TryGetObj(map, "sniffer") is { } snifferEl) {
-                    mergedSniffer = mergedSniffer.HasValue
-                        ? DeepMergeJsonObjects(mergedSniffer.Value, snifferEl)
-                        : snifferEl.Clone();
+                foreach (var (rk, rv) in DedupeJsonProps(rpEl)) {
+                    var name = rk.Trim();
+                    if (string.IsNullOrWhiteSpace(name) || rv.ValueKind != JK.Object) continue;
+                    merged.ClashRuleProviders.TryGetValue(name, out var existing);
+                    merged.ClashRuleProviders[name] = ClashYamlParser.ParseRuleProviderFromElement(rv, existing);
                 }
             }
 
-            if (globalDoc != null) ApplyLayer(globalDoc.RootElement);
-            if (profileDoc != null) ApplyLayer(profileDoc.RootElement);
-
-            if (strictReferenceValidation) {
-                ValidateMergedOverrideReferences(merged, addedRulesForValidation, addedGroupsForValidation, isEn);
+            // 5. Rules: rules (replace), prepend-rules, append-rules
+            if (layer.ReplaceRules != null) {
+                merged.ClashRules = [.. layer.ReplaceRules];
+                addedRulesForValidation.AddRange(layer.ReplaceRules);
+            }
+            if (layer.PrependRules is { Count: > 0 } preRules) {
+                merged.ClashRules = [.. preRules, .. merged.ClashRules];
+                overridePrependRules = [.. preRules, .. overridePrependRules];
+                addedRulesForValidation.AddRange(preRules);
+            }
+            if (layer.AppendRules is { Count: > 0 } appRules) {
+                merged.ClashRules = [.. merged.ClashRules, .. appRules];
+                overrideAppendRules.AddRange(appRules);
+                addedRulesForValidation.AddRange(appRules);
             }
 
-            var overlay = new ProfileMergeOverlay {
-                Dns = mergedDns,
-                Sniffer = mergedSniffer,
-                Hosts = overrideHosts is { Count: > 0 } ? overrideHosts : null,
-                PrependRules = overridePrependRules.Count > 0 ? overridePrependRules : null,
-                AppendRules = overrideAppendRules.Count > 0 ? overrideAppendRules : null,
-                OverrideGroupNames = overrideGroupNames.Count > 0 ? overrideGroupNames : null
-            };
-            return (merged, overlay);
-        } finally {
-            ownedGlobalDoc?.Dispose();
-            ownedProfileDoc?.Dispose();
+            // 6. Hosts (recursive / key-level map merge)
+            if (layer.Hosts is { Count: > 0 } hosts) {
+                if (!hostsCloned) {
+                    merged.ClashHosts = ModelCloneHelpers.CloneStringListDict(merged.ClashHosts);
+                    hostsCloned = true;
+                }
+                overrideHosts ??= new(CiCmp);
+                foreach (var (ck, vals) in hosts) {
+                    overrideHosts[ck] = [.. vals];
+                    merged.ClashHosts[ck] = [.. vals];
+                }
+            }
+
+            // 7. DNS (recursive map merge)
+            if (layer.Dns is { } dnsEl) {
+                mergedDns = mergedDns.HasValue ? DeepMergeJsonObjects(mergedDns.Value, dnsEl) : dnsEl;
+            }
+
+            // 8. Sniffer (recursive map merge)
+            if (layer.Sniffer is { } snifferEl) {
+                mergedSniffer = mergedSniffer.HasValue
+                    ? DeepMergeJsonObjects(mergedSniffer.Value, snifferEl)
+                    : snifferEl;
+            }
         }
+
+        if (globalLayer != null) ApplyLayer(globalLayer);
+        if (profileLayer != null) ApplyLayer(profileLayer);
+
+        if (strictReferenceValidation) {
+            ValidateMergedOverrideReferences(merged, addedRulesForValidation, addedGroupsForValidation, isEn);
+        }
+
+        var overlay = new ProfileMergeOverlay {
+            Dns = mergedDns,
+            Sniffer = mergedSniffer,
+            Hosts = overrideHosts is { Count: > 0 } ? overrideHosts : null,
+            PrependRules = overridePrependRules.Count > 0 ? overridePrependRules : null,
+            AppendRules = overrideAppendRules.Count > 0 ? overrideAppendRules : null,
+            OverrideGroupNames = overrideGroupNames.Count > 0 ? overrideGroupNames : null
+        };
+        return (merged, overlay);
+    }
+
+    private static ProxyNode DetachProxyNodeJson(ProxyNode node) {
+        if (node.RawProxy != null) {
+            Dictionary<string, JsonElement> cloned = new(node.RawProxy.Count, OrdCmp);
+            foreach (var (k, v) in node.RawProxy) cloned[k] = v.Clone();
+            node.RawProxy = cloned;
+        }
+        if (node.PluginOpts != null) {
+            Dictionary<string, JsonElement> cloned = new(node.PluginOpts.Count, OrdCmp);
+            foreach (var (k, v) in node.PluginOpts) cloned[k] = v.Clone();
+            node.PluginOpts = cloned;
+        }
+        return node;
+    }
+
+    private static List<ProxyNode> CloneProxyNodes(List<ProxyNode> source) {
+        List<ProxyNode> list = new(source.Count);
+        foreach (var n in source) list.Add(n.Clone());
+        return list;
+    }
+
+    private static List<PolicyGroup> ClonePolicyGroups(List<PolicyGroup> source) {
+        List<PolicyGroup> list = new(source.Count);
+        foreach (var g in source) list.Add(g.Clone());
+        return list;
     }
 
     private static List<ProxyNode> ParseOverrideProxies(JsonElement arr) {
@@ -380,17 +514,7 @@ public static partial class CoreConfigBuilder {
         foreach (var item in arr.EnumerateArray()) {
             if (item.ValueKind != JK.Object) continue;
             if (ClashYamlParser.HydrateProxyNode(item, null) is { } node && !string.IsNullOrWhiteSpace(node.Name)) {
-                if (node.RawProxy != null) {
-                    Dictionary<string, JsonElement> cloned = new(node.RawProxy.Count, OrdCmp);
-                    foreach (var (k, v) in node.RawProxy) cloned[k] = v.Clone();
-                    node.RawProxy = cloned;
-                }
-                if (node.PluginOpts != null) {
-                    Dictionary<string, JsonElement> cloned = new(node.PluginOpts.Count, OrdCmp);
-                    foreach (var (k, v) in node.PluginOpts) cloned[k] = v.Clone();
-                    node.PluginOpts = cloned;
-                }
-                list.Add(node);
+                list.Add(DetachProxyNodeJson(node));
             }
         }
         return list;

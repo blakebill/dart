@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using Dart.Core.Converter;
 using Dart.Core.Models;
@@ -10,7 +12,7 @@ using Xunit;
 
 namespace Dart.Tests;
 
-public sealed class ProfileMergeOverrideTests
+public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
 {
     private const string BaseSubscriptionYaml = """
         proxies:
@@ -1218,5 +1220,426 @@ public sealed class ProfileMergeOverrideTests
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private static string BuildLargeOverrideYaml(string tag, int proxyCount = 500, int groupCount = 40, int ruleCount = 4000, int hostCount = 200)
+    {
+        var sb = new StringBuilder(480 * 1024);
+        sb.AppendLine("prepend-proxies:");
+        for (var i = 0; i < proxyCount; i++)
+        {
+            sb.Append("  - name: ").Append(tag).Append("-Proxy-").Append(i).AppendLine();
+            sb.AppendLine("    type: ss");
+            sb.Append("    server: proxy-").Append(i).Append(".edge.example.com").AppendLine();
+            sb.AppendLine("    port: 443");
+            sb.AppendLine("    cipher: aes-128-gcm");
+            sb.Append("    password: secret-").Append(tag).Append('-').Append(i).AppendLine();
+            sb.AppendLine("    udp: true");
+            sb.AppendLine("    plugin: obfs");
+            sb.AppendLine("    plugin-opts:");
+            sb.AppendLine("      mode: tls");
+            sb.Append("      host: cdn-").Append(i).Append(".example.com").AppendLine();
+        }
+
+        sb.AppendLine("prepend-proxy-groups:");
+        for (var i = 0; i < groupCount; i++)
+        {
+            sb.Append("  - name: ").Append(tag).Append("-Group-").Append(i).AppendLine();
+            sb.AppendLine("    type: select");
+            sb.AppendLine("    proxies:");
+            sb.Append("      - ").Append(tag).Append("-Proxy-").Append(i % proxyCount).AppendLine();
+            sb.AppendLine("      - DIRECT");
+        }
+
+        sb.AppendLine("prepend-rules:");
+        for (var i = 0; i < ruleCount; i++)
+        {
+            sb.Append("  - DOMAIN-SUFFIX,svc-").Append(i).Append('.').Append(tag).Append(".example.com,")
+                .Append(tag).Append("-Group-").Append(i % groupCount).AppendLine();
+        }
+
+        sb.AppendLine("hosts:");
+        for (var i = 0; i < hostCount; i++)
+        {
+            sb.Append("  host-").Append(i).Append('.').Append(tag).Append(".internal: 10.20.")
+                .Append(i / 256).Append('.').Append(i % 256).AppendLine();
+        }
+
+        sb.AppendLine("dns:");
+        sb.AppendLine("  enable: true");
+        sb.AppendLine("  nameserver:");
+        sb.AppendLine("    - https://dns.alidns.com/dns-query");
+        sb.AppendLine("    - https://doh.pub/dns-query");
+        sb.AppendLine("  nameserver-policy:");
+        for (var i = 0; i < 60; i++)
+        {
+            sb.Append("    '+.dns-").Append(i).Append('.').Append(tag).Append(".internal': 10.0.0.")
+                .Append((i % 250) + 1).AppendLine();
+        }
+
+        sb.AppendLine("sniffer:");
+        sb.AppendLine("  enable: true");
+        sb.AppendLine("  override-destination: true");
+        sb.AppendLine("  skip-domain:");
+        sb.Append("    - '+.").Append(tag).Append(".local'").AppendLine();
+        return sb.ToString();
+    }
+
+    [Fact]
+    public void ApplyProfileMergeLayers_CachesCompiledLayers_ZeroReparsesOnRepeatedBuilds_AndSwitchesProfileWithoutReparsingGlobal()
+    {
+        var baseProfile = BuildBaseProfile();
+        const string globalYaml = """
+            prepend-proxies:
+              - name: Cache-Global-Node
+                type: ss
+                server: cache-global.example.com
+                port: 443
+                cipher: aes-128-gcm
+                password: global-cache-secret
+            prepend-rules:
+              - DOMAIN-SUFFIX,cache-global.example.com,PROXY
+            dns:
+              nameserver:
+                - https://1.1.1.1/dns-query
+            """;
+        const string profileYamlA = """
+            append-proxies:
+              - name: Cache-Profile-A-Node
+                type: ss
+                server: cache-prof-a.example.com
+                port: 443
+                cipher: aes-128-gcm
+                password: prof-a-secret
+            append-rules:
+              - DOMAIN-SUFFIX,cache-prof-a.example.com,DIRECT
+            """;
+        const string profileYamlB = """
+            append-proxies:
+              - name: Cache-Profile-B-Node
+                type: ss
+                server: cache-prof-b.example.com
+                port: 443
+                cipher: aes-128-gcm
+                password: prof-b-secret
+            append-rules:
+              - DOMAIN-SUFFIX,cache-prof-b.example.com,DIRECT
+            """;
+
+        CoreConfigBuilder.ClearProfileMergeLayerCachesForTest();
+        var parses = new List<string>();
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = ctx => parses.Add(ctx);
+        try
+        {
+            // 1. First build (cache miss for both global and profile A) -> 1 parse per layer
+            var (firstMerged, firstOverlay) = CoreConfigBuilder.ApplyProfileMergeLayers(
+                baseProfile, globalYaml, profileYamlA, isEn: true);
+            Assert.Equal(2, parses.Count);
+            Assert.NotNull(firstOverlay);
+            Assert.Contains(firstMerged.Nodes, static n => n.Name == "Cache-Global-Node");
+            Assert.Contains(firstMerged.Nodes, static n => n.Name == "Cache-Profile-A-Node");
+
+            // 2. Repeated build with identical YAML and null pre-parsed docs -> 0 parses
+            parses.Clear();
+            var (secondMerged, secondOverlay) = CoreConfigBuilder.ApplyProfileMergeLayers(
+                baseProfile, globalYaml, profileYamlA, isEn: true);
+            Assert.Empty(parses);
+            Assert.NotNull(secondOverlay);
+            Assert.Equal(firstMerged.Nodes.Select(static n => n.Name), secondMerged.Nodes.Select(static n => n.Name));
+            Assert.Equal(firstMerged.ClashRules, secondMerged.ClashRules);
+            Assert.Equal(firstOverlay.Dns!.Value.GetRawText(), secondOverlay.Dns!.Value.GetRawText());
+
+            // 3. Switch to profile B while keeping global unchanged -> only profile B parses (1 parse)
+            parses.Clear();
+            var (switchedMerged, _) = CoreConfigBuilder.ApplyProfileMergeLayers(
+                baseProfile, globalYaml, profileYamlB, isEn: true);
+            Assert.Single(parses);
+            Assert.Contains(switchedMerged.Nodes, static n => n.Name == "Cache-Global-Node");
+            Assert.Contains(switchedMerged.Nodes, static n => n.Name == "Cache-Profile-B-Node");
+
+            // 4. Subsequent build for profile B -> 0 parses
+            parses.Clear();
+            _ = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, profileYamlB, isEn: true);
+            Assert.Empty(parses);
+
+            // 5. Invalid YAML is never cached and preserves localized English/Chinese validation errors
+            const string invalidYaml = "dns: not-a-map";
+            var errEn = Assert.Throws<InvalidDataException>(() =>
+                CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, invalidYaml, null, isEn: true));
+            Assert.Equal("dns must be a YAML mapping.", errEn.Message);
+            var errZh = Assert.Throws<InvalidDataException>(() =>
+                CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, invalidYaml, null, isEn: false));
+            Assert.Equal("dns 必须是 YAML 键值映射。", errZh.Message);
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+    }
+
+    [Fact]
+    public void ProfileMergeLayers_HydrateEachOverrideProxyOnce_OnPreParsedAndCacheMissBuilds()
+    {
+        var baseProfile = BuildBaseProfile();
+        const string overrideYaml = """
+            prepend-proxies:
+              - name: Hydrate-Pre-1
+                type: ss
+                server: pre1.example.com
+                port: 443
+                cipher: aes-128-gcm
+                password: pwd-1
+                plugin: obfs
+                plugin-opts:
+                  mode: tls
+                  host: pre1.cdn.example.com
+            append-proxies:
+              - name: Hydrate-App-1
+                type: ss
+                server: app1.example.com
+                port: 8443
+                cipher: aes-128-gcm
+                password: pwd-2
+              - name: Hydrate-App-2
+                type: ss
+                server: app2.example.com
+                port: 8443
+                cipher: aes-128-gcm
+                password: pwd-3
+            """;
+
+        var hydratedNames = new List<string>();
+        ClashYamlParser.HydrateProxyNodeObserverForTest = name => hydratedNames.Add(name);
+        try
+        {
+            // 1. ParseAndValidateProfileMergeYaml followed by ApplyProfileMergeLayers(preParsedGlobalDoc) -> 1 hydration per proxy
+            var (normalized, doc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml(overrideYaml, isEn: true);
+            using (doc)
+            {
+                Assert.NotNull(normalized);
+                Assert.NotNull(doc);
+                var (mergedPreParsed, _) = CoreConfigBuilder.ApplyProfileMergeLayers(
+                    baseProfile, normalized, null, isEn: true, preParsedGlobalDoc: doc);
+                Assert.Equal(3, hydratedNames.Count);
+                Assert.Contains(mergedPreParsed.Nodes, static n => n.Name == "Hydrate-Pre-1");
+                Assert.Contains(mergedPreParsed.Nodes, static n => n.Name == "Hydrate-App-1");
+                Assert.Contains(mergedPreParsed.Nodes, static n => n.Name == "Hydrate-App-2");
+            }
+
+            // 2. Cache-miss ApplyProfileMergeLayers -> 1 hydration per proxy (not 2)
+            CoreConfigBuilder.ClearProfileMergeLayerCachesForTest();
+            hydratedNames.Clear();
+            var (mergedMiss, _) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, overrideYaml, null, isEn: true);
+            Assert.Equal(3, hydratedNames.Count);
+            var preNode = Assert.Single(mergedMiss.Nodes, static n => n.Name == "Hydrate-Pre-1");
+            Assert.NotNull(preNode.RawProxy);
+            Assert.Equal("pre1.example.com", preNode.RawProxy["server"].GetString());
+            Assert.NotNull(preNode.PluginOpts);
+            Assert.Equal("tls", preNode.PluginOpts["mode"].GetString());
+
+            // 3. Cache-hit ApplyProfileMergeLayers -> 0 hydrations and detached JsonElements remain readable
+            hydratedNames.Clear();
+            var (mergedHit, _) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, overrideYaml, null, isEn: true);
+            Assert.Empty(hydratedNames);
+            var preNodeHit = Assert.Single(mergedHit.Nodes, static n => n.Name == "Hydrate-Pre-1");
+            Assert.Equal("pre1.example.com", preNodeHit.RawProxy!["server"].GetString());
+            Assert.Equal("tls", preNodeHit.PluginOpts!["mode"].GetString());
+        }
+        finally
+        {
+            ClashYamlParser.HydrateProxyNodeObserverForTest = null;
+        }
+    }
+
+    [Fact]
+    public void ApplyProfileMergeLayers_CachedLayer_IsolatesDownstreamMutations()
+    {
+        var baseProfile = BuildBaseProfile();
+        const string globalYaml = """
+            prepend-proxies:
+              - name: Isolated-Node
+                type: vmess
+                server: isolated.example.com
+                port: 443
+                uuid: 11111111-1111-1111-1111-111111111111
+                alterId: 0
+                cipher: auto
+                tls: true
+                alpn:
+                  - h2
+                network: ws
+                ws-opts:
+                  path: /ws-origin
+                  headers:
+                    Host: origin.example.com
+            prepend-proxy-groups:
+              - name: Isolated-Group
+                type: select
+                proxies:
+                  - Isolated-Node
+                  - DIRECT
+                use:
+                  - base-prov
+            prepend-rules:
+              - DOMAIN-SUFFIX,isolated-pre.example.com,Isolated-Group
+            append-rules:
+              - DOMAIN-SUFFIX,isolated-app.example.com,DIRECT
+            hosts:
+              isolated.internal:
+                - 10.10.10.1
+            dns:
+              nameserver:
+                - https://1.1.1.1/dns-query
+            sniffer:
+              override-destination: false
+            """;
+
+        CoreConfigBuilder.ClearProfileMergeLayerCachesForTest();
+        var (merged1, overlay1) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, null, isEn: true);
+        Assert.NotNull(overlay1);
+
+        // Mutate every returned collection, ProxyNode, PolicyGroup, host list, and overlay collection
+        var node1 = Assert.Single(merged1.Nodes, static n => n.Name == "Isolated-Node");
+        node1.Name = "MUTATED-NODE";
+        node1.Server = "mutated.invalid";
+        node1.Alpn!.Add("http/1.1");
+        node1.WsOpts!.Path = "/mutated";
+        node1.WsOpts.Headers!["Host"] = "mutated.invalid";
+        node1.RawProxy!["injected"] = JsonDocument.Parse("\"bad\"").RootElement.Clone();
+        merged1.Nodes.Clear();
+
+        var grp1 = Assert.Single(merged1.PolicyGroups, static g => g.Name == "Isolated-Group");
+        grp1.Name = "MUTATED-GROUP";
+        grp1.Members.Add("MUTATED-MEMBER");
+        grp1.Providers!.Add("MUTATED-PROVIDER");
+        merged1.PolicyGroups.Clear();
+
+        merged1.ClashRules.Add("MATCH,REJECT");
+        merged1.ClashRules.Clear();
+        merged1.ClashHosts["isolated.internal"].Add("9.9.9.9");
+        merged1.ClashHosts["injected.internal"] = ["1.2.3.4"];
+
+        overlay1.Hosts!["isolated.internal"].Add("8.8.8.8");
+        overlay1.PrependRules!.Add("MUTATED-PRE");
+        overlay1.AppendRules!.Add("MUTATED-APP");
+        overlay1.OverrideGroupNames!.Add("MUTATED-OVERRIDE-GRP");
+
+        // Second call served from cache must be completely unaffected
+        var parseCount = 0;
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => parseCount++;
+        try
+        {
+            var (merged2, overlay2) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, null, isEn: true);
+            Assert.Equal(0, parseCount);
+            Assert.NotNull(overlay2);
+
+            var node2 = Assert.Single(merged2.Nodes, static n => n.Name == "Isolated-Node");
+            Assert.Equal("isolated.example.com", node2.Server);
+            Assert.Equal(["h2"], node2.Alpn);
+            Assert.Equal("/ws-origin", node2.WsOpts!.Path);
+            Assert.Equal("origin.example.com", node2.WsOpts.Headers!["Host"]);
+            Assert.False(node2.RawProxy!.ContainsKey("injected"));
+
+            var grp2 = Assert.Single(merged2.PolicyGroups, static g => g.Name == "Isolated-Group");
+            Assert.Equal(["Isolated-Node", "DIRECT"], grp2.Members);
+            Assert.Equal(["base-prov"], grp2.Providers);
+
+            Assert.Equal(["DOMAIN-SUFFIX,isolated-pre.example.com,Isolated-Group"], overlay2.PrependRules);
+            Assert.Equal(["DOMAIN-SUFFIX,isolated-app.example.com,DIRECT"], overlay2.AppendRules);
+            Assert.Equal(["10.10.10.1"], merged2.ClashHosts["isolated.internal"]);
+            Assert.False(merged2.ClashHosts.ContainsKey("injected.internal"));
+            Assert.Equal(["10.10.10.1"], overlay2.Hosts!["isolated.internal"]);
+            Assert.DoesNotContain("MUTATED-OVERRIDE-GRP", overlay2.OverrideGroupNames!);
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+    }
+
+    [Fact]
+    public void ApplyProfileMergeLayers_LargeOverrideYaml_BenchmarkRepeatedBuilds()
+    {
+        var baseProfile = BuildBaseProfile();
+        var globalYaml = BuildLargeOverrideYaml("global-bench", proxyCount: 420, groupCount: 30, ruleCount: 3500, hostCount: 150);
+        var profileYaml = BuildLargeOverrideYaml("profile-bench", proxyCount: 420, groupCount: 30, ruleCount: 3500, hostCount: 150);
+        Assert.True(globalYaml.Length is > 250_000 and < 512 * 1024, $"globalYaml size={globalYaml.Length}");
+        Assert.True(profileYaml.Length is > 250_000 and < 512 * 1024, $"profileYaml size={profileYaml.Length}");
+
+        // Warmup JIT on both cold and warm paths
+        CoreConfigBuilder.ClearProfileMergeLayerCachesForTest();
+        _ = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, profileYaml, isEn: true);
+        _ = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, profileYaml, isEn: true);
+
+        const int coldIterations = 5;
+        const int warmIterations = 10;
+        var coldParses = 0;
+        var warmParses = 0;
+        var warmHydrations = 0;
+
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => coldParses++;
+        long coldAllocBytes;
+        double coldElapsedMs;
+        try
+        {
+            var allocBeforeCold = GC.GetAllocatedBytesForCurrentThread();
+            var tCold = Stopwatch.GetTimestamp();
+            for (var i = 0; i < coldIterations; i++)
+            {
+                CoreConfigBuilder.ClearProfileMergeLayerCachesForTest();
+                var (merged, overlay) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, profileYaml, isEn: true);
+                Assert.NotNull(overlay);
+                Assert.True(merged.Nodes.Count >= 840);
+            }
+            coldElapsedMs = Stopwatch.GetElapsedTime(tCold).TotalMilliseconds;
+            coldAllocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBeforeCold;
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => warmParses++;
+        ClashYamlParser.HydrateProxyNodeObserverForTest = _ => warmHydrations++;
+        long warmAllocBytes;
+        double warmElapsedMs;
+        try
+        {
+            var allocBeforeWarm = GC.GetAllocatedBytesForCurrentThread();
+            var tWarm = Stopwatch.GetTimestamp();
+            for (var i = 0; i < warmIterations; i++)
+            {
+                var (merged, overlay) = CoreConfigBuilder.ApplyProfileMergeLayers(baseProfile, globalYaml, profileYaml, isEn: true);
+                Assert.NotNull(overlay);
+                Assert.True(merged.Nodes.Count >= 840);
+            }
+            warmElapsedMs = Stopwatch.GetElapsedTime(tWarm).TotalMilliseconds;
+            warmAllocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBeforeWarm;
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+            ClashYamlParser.HydrateProxyNodeObserverForTest = null;
+        }
+
+        var coldMsPerBuild = coldElapsedMs / coldIterations;
+        var warmMsPerBuild = warmElapsedMs / warmIterations;
+        var coldAllocPerBuild = coldAllocBytes / coldIterations;
+        var warmAllocPerBuild = warmAllocBytes / warmIterations;
+
+        output.WriteLine(
+            $"Large merge benchmark ({globalYaml.Length + profileYaml.Length:N0} chars total): " +
+            $"cold={coldMsPerBuild:F2} ms/build ({coldAllocPerBuild:N0} B/build, {coldParses} parses/{coldIterations} builds), " +
+            $"warm={warmMsPerBuild:F2} ms/build ({warmAllocPerBuild:N0} B/build, {warmParses} parses/{warmIterations} builds), " +
+            $"speedup={coldMsPerBuild / Math.Max(warmMsPerBuild, 0.001):F1}x, " +
+            $"allocReduction={coldAllocPerBuild / (double)Math.Max(warmAllocPerBuild, 1):F1}x");
+
+        Assert.Equal(coldIterations * 2, coldParses);
+        Assert.Equal(0, warmParses);
+        Assert.Equal(0, warmHydrations);
+        Assert.True(warmAllocPerBuild < coldAllocPerBuild / 4,
+            $"Expected cached merge ({warmAllocPerBuild:N0} B/build) to allocate far less than uncached ({coldAllocPerBuild:N0} B/build).");
+        Assert.True(warmMsPerBuild < coldMsPerBuild / 2,
+            $"Expected cached merge ({warmMsPerBuild:F2} ms/build) to be significantly faster than uncached ({coldMsPerBuild:F2} ms/build).");
     }
 }

@@ -4,6 +4,7 @@ using System.Collections.Frozen;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -1083,28 +1084,164 @@ public static partial class CoreConfigBuilder {
     private sealed class PolicyTable {
         public readonly List<(string Key, string[] Parts, List<string> Servers)> Entries = [];
         private readonly Dictionary<string, int> _idx = new(OrdCmp);
+        private readonly Dictionary<string, List<(int Idx, int Score)>> _exact = new(CiCmp);
+        private readonly Dictionary<string, List<(int Idx, int Score)>> _suffix = new(CiCmp);
+        private readonly List<(string Pattern, int Idx, int Score)> _wild = [];
+
         public void Set(string key, List<string> srvs, bool overwrite = true, string[]? preSplit = null) {
             if (_idx.TryGetValue(key, out var i)) { if (overwrite) Entries[i] = (key, Entries[i].Parts, srvs); return; }
-            _idx[key] = Entries.Count; Entries.Add((key, preSplit ?? SplitTrim(key, ','), srvs));
+            var idx = Entries.Count;
+            var parts = preSplit ?? SplitTrim(key, ',');
+            _idx[key] = idx;
+            Entries.Add((key, parts, srvs));
+            IndexEntry(idx, parts);
         }
-        public bool MatchesAnyDomain(string domain) => Entries.Any(e => MatchSpecificity(e.Parts, domain) > 0);
-        public (bool Matched, bool AllSelf) InspectBootstrap(string host, HashSet<string> selfSet) {
-            bool m = false, ns = false;
-            foreach (var (_, parts, srvs) in Entries) {
-                if (MatchSpecificity(parts, host) <= 0) continue;
-                m = true;
-                ns |= srvs.Any(s => ParseDnsEndpoint(s).Host is { Length: > 0 } h && !selfSet.Contains(h));
+
+        private void IndexEntry(int idx, string[] parts) {
+            static void AddBucket(Dictionary<string, List<(int Idx, int Score)>> map, string k, int i, int sc) {
+                if (!map.TryGetValue(k, out var list)) map[k] = list = [];
+                list.Add((i, sc));
             }
-            return (m, m && !ns);
+            foreach (var raw in parts) {
+                if (!IsExplicitPolicy(raw)) continue;
+                var p = raw.AsSpan().Trim().TrimEnd('.');
+                if (p.IsEmpty) continue;
+                if (p.StartsWith("+.", Ord)) {
+                    var sc = 1_000 + p.TrimStart(".*+").Length;
+                    var s = p[2..].ToString();
+                    AddBucket(_exact, s, idx, sc);
+                    AddBucket(_suffix, s, idx, sc);
+                } else if (p.StartsWith("*.", Ord)) {
+                    AddBucket(_suffix, p[2..].ToString(), idx, 1_000 + p.TrimStart(".*+").Length);
+                } else if (p[0] == '.') {
+                    AddBucket(_suffix, p[1..].ToString(), idx, 1_000 + p.TrimStart(".*+").Length);
+                } else if (!p.Contains('*')) {
+                    AddBucket(_exact, p.ToString(), idx, 10_000 + p.Length);
+                } else {
+                    _wild.Add((raw, idx, 1_000 + p.TrimStart(".*+").Length));
+                }
+            }
         }
+
+        public bool MatchesAnyDomain(string domain) {
+            var d = domain.AsSpan().Trim().TrimEnd('.');
+            if (d.IsEmpty) return false;
+            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().ContainsKey(d)) return true;
+            if (_suffix.Count > 0) {
+                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+                var rem = d;
+                while (rem.IndexOf('.') is >= 0 and var dot) {
+                    rem = rem[(dot + 1)..];
+                    if (rem.IsEmpty) break;
+                    if (sl.ContainsKey(rem)) return true;
+                }
+            }
+            foreach (var (pat, _, _) in _wild) if (WildcardMatch(pat, domain)) return true;
+            return false;
+        }
+
+        public (bool Matched, bool AllSelf) InspectBootstrap(string host, HashSet<string> selfSet) {
+            var d = host.AsSpan().Trim().TrimEnd('.');
+            if (d.IsEmpty) return (false, false);
+            bool m = false;
+            bool CheckEntry(int idx) {
+                m = true;
+                foreach (var s in Entries[idx].Servers)
+                    if (ParseDnsEndpoint(s).Host is { Length: > 0 } h && !selfSet.Contains(h))
+                        return true;
+                return false;
+            }
+            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex))
+                foreach (var (idx, _) in ex) if (CheckEntry(idx)) return (true, false);
+            if (_suffix.Count > 0) {
+                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+                var rem = d;
+                while (rem.IndexOf('.') is >= 0 and var dot) {
+                    rem = rem[(dot + 1)..];
+                    if (rem.IsEmpty) break;
+                    if (sl.TryGetValue(rem, out var sf))
+                        foreach (var (idx, _) in sf) if (CheckEntry(idx)) return (true, false);
+                }
+            }
+            foreach (var (pat, idx, _) in _wild)
+                if (WildcardMatch(pat, host) && CheckEntry(idx)) return (true, false);
+            return (m, m);
+        }
+
         public List<string>? FindBestMatch(string primary, string canonical) {
-            List<string>? best = null;
-            int bestSc = 0;
-            var chk = !EqI(canonical, primary);
-            foreach (var (_, parts, srvs) in Entries)
-                if (Math.Max(MatchSpecificity(parts, primary), chk ? MatchSpecificity(parts, canonical) : 0) is var sc && sc > bestSc)
-                    (bestSc, best) = (sc, srvs);
-            return best;
+            int bestSc = 0, bestIdx = int.MaxValue;
+            void Consider(int idx, int sc) {
+                if (sc > bestSc || (sc == bestSc && idx < bestIdx)) (bestSc, bestIdx) = (sc, idx);
+            }
+            void Scan(string domain) {
+                var d = domain.AsSpan().Trim().TrimEnd('.');
+                if (d.IsEmpty) return;
+                if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex))
+                    foreach (var (idx, sc) in ex) Consider(idx, sc);
+                if (_suffix.Count > 0) {
+                    var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+                    var rem = d;
+                    while (rem.IndexOf('.') is >= 0 and var dot) {
+                        rem = rem[(dot + 1)..];
+                        if (rem.IsEmpty) break;
+                        if (sl.TryGetValue(rem, out var sf))
+                            foreach (var (idx, sc) in sf) Consider(idx, sc);
+                    }
+                }
+                foreach (var (pat, idx, sc) in _wild)
+                    if ((sc > bestSc || (sc == bestSc && idx < bestIdx)) && WildcardMatch(pat, domain))
+                        (bestSc, bestIdx) = (sc, idx);
+            }
+            Scan(primary);
+            if (!EqI(canonical, primary)) Scan(canonical);
+            return bestSc > 0 ? Entries[bestIdx].Servers : null;
+        }
+    }
+
+    private sealed class NodeDomainIndex {
+        private readonly HashSet<string> _exact = new(CiCmp);
+        private readonly HashSet<string> _properSuffixes = new(CiCmp);
+        private readonly IReadOnlyList<string> _domains;
+
+        public NodeDomainIndex(IReadOnlyList<string> domains) {
+            _domains = domains;
+            var sl = _properSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (var raw in domains) {
+                var d = raw.AsSpan().Trim().TrimEnd('.');
+                if (d.IsEmpty) continue;
+                var norm = d.Length == raw.Length ? raw : d.ToString();
+                if (!_exact.Add(norm)) continue;
+                var rem = d;
+                while (rem.IndexOf('.') is >= 0 and var dot) {
+                    rem = rem[(dot + 1)..];
+                    if (rem.IsEmpty) break;
+                    if (!sl.Contains(rem)) _properSuffixes.Add(rem.ToString());
+                }
+            }
+        }
+
+        public bool MatchesAnyPart(string[] parts) {
+            if (_exact.Count == 0) return false;
+            var el = _exact.GetAlternateLookup<ReadOnlySpan<char>>();
+            var sl = _properSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
+            foreach (var raw in parts) {
+                if (!IsExplicitPolicy(raw)) continue;
+                var p = raw.AsSpan().Trim().TrimEnd('.');
+                if (p.IsEmpty) continue;
+                if (p.StartsWith("+.", Ord)) {
+                    var s = p[2..];
+                    if (el.Contains(s) || sl.Contains(s)) return true;
+                } else if (p.StartsWith("*.", Ord)) {
+                    if (sl.Contains(p[2..])) return true;
+                } else if (p[0] == '.') {
+                    if (sl.Contains(p[1..])) return true;
+                } else if (!p.Contains('*')) {
+                    if (el.Contains(p)) return true;
+                } else {
+                    foreach (var d in _domains) if (WildcardMatch(raw, d)) return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -1149,13 +1286,13 @@ public static partial class CoreConfigBuilder {
         var hosts = preParsedHosts ?? ParseHostTable(s.UseProfileDns ? profileHosts : null);
         var hasHosts = hosts.Ips.Count > 0 || hosts.Exact.Count > 0 || hosts.Wild.Count > 0;
         List<string> nodeDoms = [], aliasDoms = [], unmappedTgts = [], privNodeRes = [], privResHosts = [], privFilterDoms = [];
-        HashSet<string> nodeSet = new(CiCmp), staticIpDoms = new(CiCmp), aliasSet = new(CiCmp), privHostSet = new(CiCmp);
+        HashSet<string> nodeSet = new(CiCmp), staticIpDoms = new(CiCmp), aliasSet = new(CiCmp), privHostSet = new(CiCmp), unmappedSet = new(CiCmp);
         Dictionary<string, HashSet<string>> selfGroups = new(CiCmp);
         void RecordChain(string seed, HashSet<string> set, List<string> list, bool stat, bool self = false, bool unm = false) {
             if (!hasHosts) {
                 if (set.Add(seed)) list.Add(seed);
                 if (self && !selfGroups.ContainsKey(seed)) selfGroups[seed] = new(CiCmp) { seed };
-                if (unm && !unmappedTgts.Contains(seed, CiCmp)) unmappedTgts.Add(seed);
+                if (unm && unmappedSet.Add(seed)) unmappedTgts.Add(seed);
                 return;
             }
             var (canon, chain, ips) = TraceHostChain(seed, hosts);
@@ -1168,7 +1305,7 @@ public static partial class CoreConfigBuilder {
                     else selfGroups[d] = new(grp, CiCmp);
                 }
             }
-            if (unm && ips == null && !unmappedTgts.Contains(canon, CiCmp)) unmappedTgts.Add(canon);
+            if (unm && ips == null && unmappedSet.Add(canon)) unmappedTgts.Add(canon);
         }
         foreach (var seed in activeNodes.Where(static n => string.IsNullOrEmpty(n.CustomNodeId))
             .Select(static n => NormDomain(n.Server)).OfType<string>().Distinct(CiCmp))
@@ -1194,8 +1331,10 @@ public static partial class CoreConfigBuilder {
                 privFilterDoms.AddRange(parts);
                 foreach (var srv in srvs) TrackHost(srv);
             }
-            foreach (var (k, parts, srvs) in SanPol(profileDns.NameserverPolicy).Entries) {
-                var matchesNode = nodeDoms.Any(d => MatchSpecificity(parts, d) > 0);
+            var nsPolEntries = SanPol(profileDns.NameserverPolicy).Entries;
+            var nodeDomIndex = nsPolEntries.Count > 0 ? new NodeDomainIndex(nodeDoms) : null;
+            foreach (var (k, parts, srvs) in nsPolEntries) {
+                var matchesNode = nodeDomIndex!.MatchesAnyPart(parts);
                 if (srvs.Any(static srv => !IsPublicDns(srv))) privFilterDoms.AddRange(parts);
                 if (matchesNode || srvs.Any(IsDirectPriv)) {
                     foreach (var srv in srvs) TrackHost(srv);
@@ -1218,7 +1357,7 @@ public static partial class CoreConfigBuilder {
                 var boot = DistinctTrim(profDef.Where(IsPureIpDns).Select(static r => SetDnsDetour(r, "DIRECT", true))
                     .Concat(WithSys(domTagged, baseDir, privNodeRes.Count > 0 || privFilterDoms.Count > 0)));
                 foreach (var ph in privResHosts) {
-                    if (staticIpDoms.Contains(ph) || hosts.Ips.Any(e => WildcardMatch(e.Pattern, ph))) continue;
+                    if (staticIpDoms.Contains(ph) || hosts.IpIndex.TryFindFirst(ph, out _)) continue;
                     var selfSet = selfGroups.TryGetValue(ph, out var g) ? g : new HashSet<string>(CiCmp) { ph };
                     if (tmPol.InspectBootstrap(ph, selfSet) is { Matched: false } or { AllSelf: true }) tmPol.Set(ph, boot, preSplit: [ph]);
                     if (psPol.InspectBootstrap(ph, selfSet).AllSelf) psPol.Set(ph, boot, preSplit: [ph]);
@@ -1349,44 +1488,197 @@ public static partial class CoreConfigBuilder {
         return (psPol, tmPol);
     }
 
+    private sealed class EffectiveDnsCacheKey(
+        HydratedSubscription? profile, bool useProfileDns, bool enableDnsOverride, bool enableTun, bool useBuiltinRules,
+        string clashMode, string dnsLocal, string dnsRemote, string mainConfigYaml, string ruleOverridesKey) : IEquatable<EffectiveDnsCacheKey> {
+        public HydratedSubscription? Profile { get; } = profile;
+        public bool UseProfileDns { get; } = useProfileDns;
+        public bool EnableDnsOverride { get; } = enableDnsOverride;
+        public bool EnableTun { get; } = enableTun;
+        public bool UseBuiltinRules { get; } = useBuiltinRules;
+        public string ClashMode { get; } = clashMode;
+        public string DnsLocal { get; } = dnsLocal;
+        public string DnsRemote { get; } = dnsRemote;
+        public string MainConfigYaml { get; } = mainConfigYaml;
+        public string RuleOverridesKey { get; } = ruleOverridesKey;
+
+        public bool Equals(EffectiveDnsCacheKey? other) =>
+            other != null
+            && ReferenceEquals(Profile, other.Profile)
+            && UseProfileDns == other.UseProfileDns
+            && EnableDnsOverride == other.EnableDnsOverride
+            && EnableTun == other.EnableTun
+            && UseBuiltinRules == other.UseBuiltinRules
+            && Eq(ClashMode, other.ClashMode)
+            && Eq(DnsLocal, other.DnsLocal)
+            && Eq(DnsRemote, other.DnsRemote)
+            && Eq(MainConfigYaml, other.MainConfigYaml)
+            && Eq(RuleOverridesKey, other.RuleOverridesKey);
+
+        public override bool Equals(object? obj) => obj is EffectiveDnsCacheKey other && Equals(other);
+        public override int GetHashCode() {
+            HashCode hc = new();
+            hc.Add(RuntimeHelpers.GetHashCode(Profile));
+            hc.Add(UseProfileDns);
+            hc.Add(EnableDnsOverride);
+            hc.Add(EnableTun);
+            hc.Add(UseBuiltinRules);
+            hc.Add(ClashMode, OrdCmp);
+            hc.Add(DnsLocal, OrdCmp);
+            hc.Add(DnsRemote, OrdCmp);
+            hc.Add(MainConfigYaml, OrdCmp);
+            hc.Add(RuleOverridesKey, OrdCmp);
+            return hc.ToHashCode();
+        }
+    }
+
+    private sealed record EffectiveDnsSnapshot(
+        MainConfigOverlay? MainOverlay, HostTable Hosts, PolicyTable? ProxyPol, PolicyTable? MergedPol,
+        List<string>? CustomDnsDirect, List<string>? CustomDnsFallback);
+
+    private const int EffectiveDnsCacheCapacity = 4;
+    private static readonly Lock EffectiveDnsCacheLock = new();
+    private static readonly List<(EffectiveDnsCacheKey Key, EffectiveDnsSnapshot Snapshot)> EffectiveDnsCache = new(EffectiveDnsCacheCapacity);
+    private static long _effectiveDnsCacheBuildCount;
+    internal static long EffectiveDnsCacheBuildCount => Volatile.Read(ref _effectiveDnsCacheBuildCount);
+
+    private static string BuildRuleOverridesCacheKey(Dictionary<string, string>? overrides) {
+        if (overrides is not { Count: > 0 }) return "";
+        var pairs = new (string K, string V)[overrides.Count];
+        var idx = 0;
+        foreach (var (k, v) in overrides) pairs[idx++] = (k, v ?? "");
+        Array.Sort(pairs, static (a, b) => string.CompareOrdinal(a.K, b.K));
+        return string.Join('\0', pairs.Select(static p => $"{p.K}={p.V}"));
+    }
+
+    private static EffectiveDnsSnapshot GetOrBuildEffectiveDnsSnapshot(HydratedSubscription? profile, AppSettings s) {
+        var key = new EffectiveDnsCacheKey(
+            profile, s.UseProfileDns, s.EnableDnsOverride, s.EnableTun, s.UseBuiltinRules,
+            s.ClashMode ?? "", s.DnsLocal ?? "", s.DnsRemote ?? "",
+            string.IsNullOrWhiteSpace(s.MainConfigYaml) ? "" : s.MainConfigYaml,
+            BuildRuleOverridesCacheKey(s.RuleOverrides));
+        lock (EffectiveDnsCacheLock) {
+            for (var i = 0; i < EffectiveDnsCache.Count; i++) {
+                if (!EffectiveDnsCache[i].Key.Equals(key)) continue;
+                var hit = EffectiveDnsCache[i];
+                if (i > 0) {
+                    EffectiveDnsCache.RemoveAt(i);
+                    EffectiveDnsCache.Insert(0, hit);
+                }
+                return hit.Snapshot;
+            }
+        }
+
+        Interlocked.Increment(ref _effectiveDnsCacheBuildCount);
+        var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
+        var effectiveHosts = MergeMainConfigHosts(s.UseProfileDns ? profile?.ClashHosts : null, mainOverlay?.Hosts);
+        var hosts = ParseHostTable(effectiveHosts);
+        List<string>? customDirect = null, customFallback = null;
+        PolicyTable? psPol = null, tmPol = null;
+        if (mainOverlay?.Dns is { ValueKind: JK.Object } customDns) {
+            Dictionary<string, JsonElement> dm = new(CiCmp);
+            foreach (var (dk, dv) in DedupeJsonProps(customDns)) dm[dk.Trim()] = dv;
+            List<string> ReadDns(string k) =>
+                !TryGetNonNull(dm, k, out var el) ? []
+                : el.ValueKind == JK.Array ? ExtractNonEmptyStringList(el)
+                : el.ValueKind == JK.String && CleanToken(el.GetString(), 1024) is { } sv ? [sv] : [];
+            var ns = ReadDns("nameserver");
+            customDirect = ReadDns("direct-nameserver") is { Count: > 0 } ds ? ds : ns;
+            customFallback = ReadDns("fallback") is { Count: > 0 } fs ? fs : ns;
+        } else if (profile != null && s.UseProfileDns && !s.EnableDnsOverride && profile.ClashDns is { HasAnyEffectiveEntries: true }) {
+            List<string> pNames = [.. profile.Nodes.Where(static n => n != null && IsNodeSupported(n, out _)).Select(static n => n.Name)];
+            List<string> prNames = [.. ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders).Keys];
+            (psPol, tmPol) = BuildDnsSection(null, s, false, "", true, profile.ClashDns, effectiveHosts, profile.Nodes, false,
+                PrepareRoutingContext(profile, s, pNames, prNames), hosts);
+        }
+        var snapshot = new EffectiveDnsSnapshot(mainOverlay, hosts, psPol, tmPol, customDirect, customFallback);
+
+        lock (EffectiveDnsCacheLock) {
+            for (var i = 0; i < EffectiveDnsCache.Count; i++) {
+                if (!EffectiveDnsCache[i].Key.Equals(key)) continue;
+                EffectiveDnsCache.RemoveAt(i);
+                break;
+            }
+            if (EffectiveDnsCache.Count >= EffectiveDnsCacheCapacity) EffectiveDnsCache.RemoveAt(EffectiveDnsCache.Count - 1);
+            EffectiveDnsCache.Insert(0, (key, snapshot));
+        }
+        return snapshot;
+    }
+
     internal static (string Resolver, string Detour, string? ProfilePrivateServer) DescribeEffectiveDnsForHost(
         HydratedSubscription? profile, AppSettings s, string host, string finalOutbound) {
         var (local, remote) = ResolveDnsDefaults(s);
         var def = (finalOutbound == "DIRECT" ? (s.EnableTun || s.EnableDnsOverride ? local : $"system, {local}") : remote,
             finalOutbound != "DIRECT" ? AC.ProxyGroup : "DIRECT", (string?)null);
         if (NormDomain(host) is not { } normHost) return def;
-        var mainOverlay = string.IsNullOrWhiteSpace(s.MainConfigYaml) ? null : TryParseMainConfigOverlay(s.MainConfigYaml);
-        var effectiveHosts = MergeMainConfigHosts(s.UseProfileDns ? profile?.ClashHosts : null, mainOverlay?.Hosts);
-        var hosts = ParseHostTable(effectiveHosts);
-        var (canon, _, staticIps) = TraceHostChain(normHost, hosts);
+        var snap = GetOrBuildEffectiveDnsSnapshot(profile, s);
+        var (canon, _, staticIps) = TraceHostChain(normHost, snap.Hosts);
         if (staticIps is { Count: > 0 }) return ($"hosts ({string.Join(", ", staticIps)})", "HOSTS", null);
-        if (mainOverlay?.Dns is { ValueKind: JK.Object } customDns) {
-            Dictionary<string, JsonElement> dm = new(CiCmp);
-            foreach (var (dk, dv) in DedupeJsonProps(customDns)) dm[dk.Trim()] = dv;
-            List<string> ReadDns(string key) =>
-                !TryGetNonNull(dm, key, out var el) ? []
-                : el.ValueKind == JK.Array ? ExtractNonEmptyStringList(el)
-                : el.ValueKind == JK.String && CleanToken(el.GetString(), 1024) is { } sv ? [sv] : [];
-            var srvs = finalOutbound == "DIRECT"
-                ? (ReadDns("direct-nameserver") is { Count: > 0 } ds ? ds : ReadDns("nameserver"))
-                : (ReadDns("fallback") is { Count: > 0 } fs ? fs : ReadDns("nameserver"));
+        if (snap.MainOverlay?.Dns is { ValueKind: JK.Object }) {
+            var srvs = finalOutbound == "DIRECT" ? snap.CustomDnsDirect : snap.CustomDnsFallback;
             return srvs is { Count: > 0 }
                 ? (srvs.Count > 1 ? $"{srvs[0]} (+{srvs.Count - 1})" : srvs[0], GetDnsDetourToken(srvs[0]) ?? def.Item2, null)
                 : def;
         }
-        if (profile == null || !s.UseProfileDns || s.EnableDnsOverride || profile.ClashDns is not { HasAnyEffectiveEntries: true })
-            return def;
-        List<string> pNames = [.. profile.Nodes.Where(static n => n != null && IsNodeSupported(n, out _)).Select(static n => n.Name)];
-        List<string> prNames = [.. ProxyProviderValidator.NormalizeProxyProviders(profile.ClashProxyProviders).Keys];
-        var (psPol, tmPol) = BuildDnsSection(null, s, false, "", true, profile.ClashDns, effectiveHosts, profile.Nodes, false,
-            PrepareRoutingContext(profile, s, pNames, prNames), hosts);
-        return (psPol.FindBestMatch(normHost, canon) ?? tmPol.FindBestMatch(normHost, canon)) is { Count: > 0 } m
+        if (snap.ProxyPol == null || snap.MergedPol == null) return def;
+        return (snap.ProxyPol.FindBestMatch(normHost, canon) ?? snap.MergedPol.FindBestMatch(normHost, canon)) is { Count: > 0 } m
             ? (m.Count > 1 ? $"{m[0]} (+{m.Count - 1})" : m[0], GetDnsDetourToken(m[0]) ?? def.Item2, m[0]) : def;
     }
 
     // --- DNS Policy & Host Helpers ---
+    private sealed class HostPatternIndex<TValue> {
+        private readonly Dictionary<string, (int Order, TValue Value)> _exact = new(CiCmp);
+        private readonly Dictionary<string, (int Order, TValue Value)> _suffix = new(CiCmp);
+        private readonly List<(int Order, string Pattern, TValue Value)> _general = [];
+
+        public void Add(string pattern, int order, TValue value) {
+            var p = pattern.AsSpan().Trim().TrimEnd('.');
+            if (p.IsEmpty) return;
+            if (p.StartsWith("+.", Ord)) {
+                var s = p[2..].ToString();
+                _exact.TryAdd(s, (order, value));
+                _suffix.TryAdd(s, (order, value));
+            } else if (p.StartsWith("*.", Ord)) {
+                _suffix.TryAdd(p[2..].ToString(), (order, value));
+            } else if (p[0] == '.') {
+                _suffix.TryAdd(p[1..].ToString(), (order, value));
+            } else if (!p.Contains('*')) {
+                _exact.TryAdd(p.ToString(), (order, value));
+            } else {
+                _general.Add((order, pattern, value));
+            }
+        }
+
+        public bool TryFindFirst(string domain, out TValue value) {
+            var d = domain.AsSpan().Trim().TrimEnd('.');
+            if (d.IsEmpty) { value = default!; return false; }
+            var bestOrder = int.MaxValue;
+            TValue bestVal = default!;
+            if (_exact.Count > 0 && _exact.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(d, out var ex) && ex.Order < bestOrder)
+                (bestOrder, bestVal) = ex;
+            if (_suffix.Count > 0) {
+                var sl = _suffix.GetAlternateLookup<ReadOnlySpan<char>>();
+                var rem = d;
+                while (rem.IndexOf('.') is >= 0 and var dot) {
+                    rem = rem[(dot + 1)..];
+                    if (rem.IsEmpty) break;
+                    if (sl.TryGetValue(rem, out var sf) && sf.Order < bestOrder)
+                        (bestOrder, bestVal) = sf;
+                }
+            }
+            foreach (var (ord, pat, val) in _general) {
+                if (ord >= bestOrder) break;
+                if (WildcardMatch(pat, domain)) { (bestOrder, bestVal) = (ord, val); break; }
+            }
+            if (bestOrder != int.MaxValue) { value = bestVal; return true; }
+            value = default!;
+            return false;
+        }
+    }
+
     private sealed record HostTable(
-        List<(string Pattern, List<string> Ips)> Ips, Dictionary<string, string> Exact, List<(string Pattern, string Target)> Wild);
+        List<(string Pattern, List<string> Ips)> Ips, Dictionary<string, string> Exact, List<(string Pattern, string Target)> Wild,
+        HostPatternIndex<List<string>> IpIndex, HostPatternIndex<string> WildIndex);
     private static string? CleanToken(string? raw, int max = int.MaxValue) =>
         !string.IsNullOrWhiteSpace(raw) && raw.Trim() is var t && t.Length <= max && t.IndexOfAny(['\r', '\n']) < 0 ? t : null;
     private static string[] SplitTrim(string s, char sep) => s.Split(sep, TrimSplit);
@@ -1424,18 +1716,26 @@ public static partial class CoreConfigBuilder {
         List<(string, List<string>)> ips = [];
         Dictionary<string, string> exact = new(CiCmp);
         List<(string, string)> wild = [];
-        if (profileHosts is not { Count: > 0 }) return new(ips, exact, wild);
+        HostPatternIndex<List<string>> ipIndex = new();
+        HostPatternIndex<string> wildIndex = new();
+        if (profileHosts is not { Count: > 0 }) return new(ips, exact, wild, ipIndex, wildIndex);
         foreach (var (rk, rv) in profileHosts) {
             if (CleanToken(rk)?.TrimEnd('.').ToLowerInvariant() is not { Length: > 0 } k || rv is not { Count: > 0 }) continue;
             List<string> parsed = [.. rv.Select(static v => v?.Trim().Trim('[', ']'))
                 .Where(static v => !string.IsNullOrEmpty(v) && IPAddress.TryParse(v, out _)).OfType<string>().Distinct(CiCmp)];
-            if (parsed.Count > 0) ips.Add((k, parsed));
-            else if (rv.Select(NormDomain).FirstOrDefault(static t => t != null) is { } tgt && !EqI(tgt, k)) {
-                if (k.Contains('*') || k.StartsWith("+.", Ord) || k[0] == '.') wild.Add((k, tgt));
-                else exact.TryAdd(k, tgt);
+            if (parsed.Count > 0) {
+                ipIndex.Add(k, ips.Count, parsed);
+                ips.Add((k, parsed));
+            } else if (rv.Select(NormDomain).FirstOrDefault(static t => t != null) is { } tgt && !EqI(tgt, k)) {
+                if (k.Contains('*') || k.StartsWith("+.", Ord) || k[0] == '.') {
+                    wildIndex.Add(k, wild.Count, tgt);
+                    wild.Add((k, tgt));
+                } else {
+                    exact.TryAdd(k, tgt);
+                }
             }
         }
-        return new(ips, exact, wild);
+        return new(ips, exact, wild, ipIndex, wildIndex);
     }
 
     private static (string Canonical, List<string> Chain, List<string>? StaticIps) TraceHostChain(string seed, HostTable h) {
@@ -1444,8 +1744,8 @@ public static partial class CoreConfigBuilder {
         HashSet<string> visited = new(CiCmp);
         for (var hop = 0; hop < 6 && visited.Add(cur); hop++) {
             chain.Add(cur);
-            if (h.Ips.FirstOrDefault(e => WildcardMatch(e.Pattern, cur)).Ips is { } ips) return (cur, chain, ips);
-            var next = h.Exact.TryGetValue(cur, out var ex) ? ex : h.Wild.FirstOrDefault(a => WildcardMatch(a.Pattern, cur)).Target;
+            if (h.IpIndex.TryFindFirst(cur, out var ips)) return (cur, chain, ips);
+            var next = h.Exact.TryGetValue(cur, out var ex) ? ex : h.WildIndex.TryFindFirst(cur, out var w) ? w : null;
             if (string.IsNullOrEmpty(next) || EqI(next, cur)) break;
             cur = next;
         }

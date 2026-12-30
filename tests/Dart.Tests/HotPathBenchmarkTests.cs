@@ -3396,4 +3396,265 @@ public sealed class HotPathBenchmarkTests : IDisposable
             newRebuilds, newCardAllocs, newRadioAllocs);
         _output.WriteLine(md.ToString());
     }
+
+    private sealed class BenchCardSlot(string id)
+    {
+        public string Id { get; } = id;
+        public int Updates { get; set; }
+    }
+
+    [Fact]
+    public void RulesView_KeyedReconciliation_1000Local_500Remote_BeforeVsAfter_Benchmark()
+    {
+        const int localCount = 1_000;
+        const int entriesPerLocalRule = 25;
+        const int remoteCount = 500;
+        const int warmup = 5;
+        const int runs = 40;
+
+        var localRules = new List<LocalRuleRecord>(localCount);
+        for (var i = 0; i < localCount; i++)
+        {
+            var values = new List<string>(entriesPerLocalRule);
+            for (var j = 0; j < entriesPerLocalRule; j++)
+                values.Add($"host-{i:D4}-{j:D2}.example.com");
+            localRules.Add(new LocalRuleRecord
+            {
+                Id = $"lr-{i:D4}",
+                Name = $"Local Rule {i:D4}",
+                Enabled = (i & 1) == 0,
+                Mode = "structured",
+                MatchType = "domain_suffix",
+                Target = i % 3 == 0 ? "direct" : "proxy",
+                Values = values
+            });
+        }
+
+        var remoteSets = new List<CustomRuleSetMetadata>(remoteCount);
+        for (var i = 0; i < remoteCount; i++)
+        {
+            remoteSets.Add(new CustomRuleSetMetadata
+            {
+                Id = $"crs-{i:D4}",
+                Name = $"Remote Set {i:D4}",
+                Enabled = true,
+                Target = i % 2 == 0 ? "proxy" : "direct",
+                Count = 200 + i,
+                Url = $"https://rules.example.com/set-{i:D4}.yaml",
+                AutoUpdateMinutes = 60,
+                MetadataRevision = 1,
+                ContentRevision = 1,
+                UpdatedAt = 1_700_000_000_000L + i
+            });
+        }
+
+        static int ComputeLegacyLocalHash(IReadOnlyList<LocalRuleRecord> list, string lang, int themeKey)
+        {
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(lang, themeKey, list.Count));
+            foreach (var r in list)
+            {
+                hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.Mode, r.MatchType, r.Target));
+                foreach (var x in r.Rules) hc.Add(x);
+                foreach (var x in r.Values) hc.Add(x);
+            }
+            return hc.ToHashCode();
+        }
+
+        static int ComputeLegacyRemoteHash(IReadOnlyList<CustomRuleSetMetadata> list, string lang, int themeKey)
+        {
+            var hc = new HashCode();
+            hc.Add(HashCode.Combine(lang, themeKey, list.Count));
+            foreach (var r in list)
+            {
+                hc.Add(HashCode.Combine(r.Id, r.Name, r.Enabled, r.AutoUpdateMinutes, r.Target, r.Count, r.Url, r.Error));
+                hc.Add(HashCode.Combine(r.MetadataRevision, r.ContentRevision, r.UpdatedAt));
+            }
+            return hc.ToHashCode();
+        }
+
+        // Seed keyed reconcilers
+        var localReconciler = new KeyedCardReconciler<BenchCardSlot>();
+        var localChildren = new List<object>(localCount);
+        long localRev = 1;
+        CardReconcileResult ReconcileLocal(long rev) => localReconciler.Reconcile(
+            localRules,
+            new("en", 1, 1, rev),
+            static r => r.Id,
+            RuleCardRenderHelper.ComputeLocalRuleCardFingerprint,
+            static r => new BenchCardSlot(r.Id),
+            static (slot, _) => slot.Updates++,
+            (idx, slot) => localChildren.Insert(idx, slot),
+            idx => localChildren.RemoveAt(idx),
+            (fromIdx, toIdx) => { var el = localChildren[fromIdx]; localChildren.RemoveAt(fromIdx); localChildren.Insert(toIdx, el); },
+            () => localChildren.Clear(),
+            () => localChildren.Add("EMPTY"),
+            () => localChildren.Count);
+
+        var remoteReconciler = new KeyedCardReconciler<BenchCardSlot>();
+        var remoteChildren = new List<object>(remoteCount);
+        long remoteRev = 1;
+        CardReconcileResult ReconcileRemote(long rev) => remoteReconciler.Reconcile(
+            remoteSets,
+            new("en", 1, 1, rev),
+            static r => r.Id,
+            RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint,
+            static r => new BenchCardSlot(r.Id),
+            static (slot, _) => slot.Updates++,
+            (idx, slot) => remoteChildren.Insert(idx, slot),
+            idx => remoteChildren.RemoveAt(idx),
+            (fromIdx, toIdx) => { var el = remoteChildren[fromIdx]; remoteChildren.RemoveAt(fromIdx); remoteChildren.Insert(toIdx, el); },
+            () => remoteChildren.Clear(),
+            () => remoteChildren.Add("EMPTY"),
+            () => remoteChildren.Count);
+
+        var initLocal = ReconcileLocal(localRev);
+        var initRemote = ReconcileRemote(remoteRev);
+        Assert.Equal(localCount, initLocal.Created);
+        Assert.Equal(remoteCount, initRemote.Created);
+
+        var legacyLocalLastHash = ComputeLegacyLocalHash(localRules, "en", 1);
+        var legacyRemoteLastHash = ComputeLegacyRemoteHash(remoteSets, "en", 1);
+
+        // Warmup
+        for (var w = 0; w < warmup; w++)
+        {
+            _ = ComputeLegacyLocalHash(localRules, "en", 1);
+            _ = ComputeLegacyRemoteHash(remoteSets, "en", 1);
+            _ = ReconcileLocal(localRev);
+            _ = ReconcileRemote(remoteRev);
+        }
+
+        // 1. No-op refresh benchmark
+        var legacyLocalNoOpSamples = new double[runs];
+        var newLocalNoOpSamples = new double[runs];
+        var legacyRemoteNoOpSamples = new double[runs];
+        var newRemoteNoOpSamples = new double[runs];
+
+        for (var r = 0; r < runs; r++)
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            _ = ComputeLegacyLocalHash(localRules, "en", 1);
+            legacyLocalNoOpSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+            t0 = Stopwatch.GetTimestamp();
+            var skipRes = ReconcileLocal(localRev);
+            newLocalNoOpSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            Assert.True(skipRes.Skipped);
+
+            t0 = Stopwatch.GetTimestamp();
+            _ = ComputeLegacyRemoteHash(remoteSets, "en", 1);
+            legacyRemoteNoOpSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+            t0 = Stopwatch.GetTimestamp();
+            var rSkipRes = ReconcileRemote(remoteRev);
+            newRemoteNoOpSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            Assert.True(rSkipRes.Skipped);
+        }
+
+        // 2. Single-item toggle/edit/sync benchmark
+        var legacyLocalEditSamples = new double[runs];
+        var newLocalEditSamples = new double[runs];
+        var legacyRemoteEditSamples = new double[runs];
+        var newRemoteEditSamples = new double[runs];
+        int legacyLocalRebuilds = 0, newLocalRebuilds = 0, newLocalUpdates = 0;
+        int legacyRemoteRebuilds = 0, newRemoteRebuilds = 0, newRemoteUpdates = 0;
+
+        var unchangedLocalCardBefore = localChildren[500];
+        var unchangedRemoteCardBefore = remoteChildren[250];
+
+        for (var r = 0; r < runs; r++)
+        {
+            localRules[0].Enabled = !localRules[0].Enabled;
+            var t0 = Stopwatch.GetTimestamp();
+            var h = ComputeLegacyLocalHash(localRules, "en", 1);
+            if (h != legacyLocalLastHash)
+            {
+                legacyLocalLastHash = h;
+                legacyLocalRebuilds += localCount;
+            }
+            legacyLocalEditSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+            localRev++;
+            t0 = Stopwatch.GetTimestamp();
+            var res = ReconcileLocal(localRev);
+            newLocalEditSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            newLocalRebuilds += res.Created;
+            newLocalUpdates += res.Updated;
+            Assert.Equal(0, res.Created);
+            Assert.Equal(1, res.Updated);
+            Assert.Equal(0, res.Removed);
+            Assert.Equal(0, res.Moved);
+
+            remoteSets[0].Count++;
+            remoteSets[0].ContentRevision++;
+            t0 = Stopwatch.GetTimestamp();
+            var rh = ComputeLegacyRemoteHash(remoteSets, "en", 1);
+            if (rh != legacyRemoteLastHash)
+            {
+                legacyRemoteLastHash = rh;
+                legacyRemoteRebuilds += remoteCount;
+            }
+            legacyRemoteEditSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+
+            remoteRev++;
+            t0 = Stopwatch.GetTimestamp();
+            var rRes = ReconcileRemote(remoteRev);
+            newRemoteEditSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            newRemoteRebuilds += rRes.Created;
+            newRemoteUpdates += rRes.Updated;
+            Assert.Equal(0, rRes.Created);
+            Assert.Equal(1, rRes.Updated);
+            Assert.Equal(0, rRes.Removed);
+            Assert.Equal(0, rRes.Moved);
+        }
+
+        Assert.Same(unchangedLocalCardBefore, localChildren[500]);
+        Assert.Same(unchangedRemoteCardBefore, remoteChildren[250]);
+        Assert.Equal(localCount * runs, legacyLocalRebuilds);
+        Assert.Equal(remoteCount * runs, legacyRemoteRebuilds);
+        Assert.Equal(0, newLocalRebuilds);
+        Assert.Equal(0, newRemoteRebuilds);
+        Assert.Equal(runs, newLocalUpdates);
+        Assert.Equal(runs, newRemoteUpdates);
+
+        var (legLocalNoOpP50, _, _, _, _) = Summarize(legacyLocalNoOpSamples);
+        var (newLocalNoOpP50, _, _, _, _) = Summarize(newLocalNoOpSamples);
+        var (legLocalEditP50, _, _, _, _) = Summarize(legacyLocalEditSamples);
+        var (newLocalEditP50, _, _, _, _) = Summarize(newLocalEditSamples);
+        var (legRemoteNoOpP50, _, _, _, _) = Summarize(legacyRemoteNoOpSamples);
+        var (newRemoteNoOpP50, _, _, _, _) = Summarize(newRemoteNoOpSamples);
+        var (legRemoteEditP50, _, _, _, _) = Summarize(legacyRemoteEditSamples);
+        var (newRemoteEditP50, _, _, _, _) = Summarize(newRemoteEditSamples);
+
+        Assert.True(newLocalNoOpP50 < legLocalNoOpP50,
+            $"Expected revision-gated local no-op P50 ({newLocalNoOpP50:0.0000}ms) < legacy ({legLocalNoOpP50:0.0000}ms).");
+        Assert.True(newLocalEditP50 < 1.0,
+            $"Expected sub-millisecond local keyed reconciliation P50 on 1,000 rules, got {newLocalEditP50:0.0000}ms.");
+        Assert.True(newRemoteEditP50 < 1.0,
+            $"Expected sub-millisecond remote keyed reconciliation P50 on 500 rule-sets, got {newRemoteEditP50:0.0000}ms.");
+
+        var md = new StringBuilder();
+        md.AppendLine("### RulesView Keyed Reconciliation Benchmark (1,000 local rules x 25 entries, 500 remote rule-sets)");
+        md.AppendLine();
+        md.AppendLine("| Workload | Path | P50 (ms) | Card Rebuilds (40 edits) | In-Place Updates |");
+        md.AppendLine("| --- | --- | ---: | ---: | ---: |");
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Local (1,000) no-op | Legacy full hash | {0:0.0000} | 0 | 0 |\n", legLocalNoOpP50);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Local (1,000) no-op | Revision gate O(1) | {0:0.0000} | 0 | 0 |\n", newLocalNoOpP50);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Local (1,000) 1-item edit | Legacy SyncStaticList | {0:0.0000} | {1} | 0 |\n", legLocalEditP50, legacyLocalRebuilds);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Local (1,000) 1-item edit | Keyed reconciler | {0:0.0000} | {1} | {2} |\n", newLocalEditP50, newLocalRebuilds, newLocalUpdates);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Remote (500) no-op | Legacy full hash | {0:0.0000} | 0 | 0 |\n", legRemoteNoOpP50);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Remote (500) no-op | Revision gate O(1) | {0:0.0000} | 0 | 0 |\n", newRemoteNoOpP50);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Remote (500) 1-item sync | Legacy SyncStaticList | {0:0.0000} | {1} | 0 |\n", legRemoteEditP50, legacyRemoteRebuilds);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| Remote (500) 1-item sync | Keyed reconciler | {0:0.0000} | {1} | {2} |\n", newRemoteEditP50, newRemoteRebuilds, newRemoteUpdates);
+        _output.WriteLine(md.ToString());
+    }
 }

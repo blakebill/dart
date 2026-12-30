@@ -3706,4 +3706,295 @@ public sealed class UiLogicAndRegressionTests
         var fewerGroups = MakeGroups(29, 200);
         Assert.NotEqual(baseline, PolicyGroupRenderHelper.ComputeStructuralHash(fewerGroups, en: false, themeKey: 1));
     }
+
+    private sealed class FakeRuleCard(string id, string label)
+    {
+        public string Id { get; } = id;
+        public string Label { get; set; } = label;
+        public int UpdateCount { get; set; }
+    }
+
+    [Fact]
+    public void RuleCardRenderHelper_Fingerprints_UseDisplayedFieldsOnly_AndIgnoreNonPreviewEntries()
+    {
+        var structured = new LocalRuleRecord
+        {
+            Id = "lr-1",
+            Name = "Work Domains",
+            Enabled = true,
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "proxy",
+            Values = ["a.com", "b.com", "c.com", "d.com", "e.com", "f.com"]
+        };
+        var fpBase = RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured);
+
+        // Mutating an entry beyond the 4-item preview slice (same count) must NOT change fingerprint
+        structured.Values[4] = "e-changed.com";
+        structured.Values[5] = "f-changed.com";
+        Assert.Equal(fpBase, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured));
+
+        // Mutating an entry inside the preview slice or changing count/displayed metadata MUST change fingerprint
+        structured.Values[3] = "d-changed.com";
+        var fpPreviewChanged = RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured);
+        Assert.NotEqual(fpBase, fpPreviewChanged);
+
+        structured.Values.Add("g.com");
+        Assert.NotEqual(fpPreviewChanged, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured));
+
+        var fpBeforeToggle = RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured);
+        structured.Enabled = false;
+        Assert.NotEqual(fpBeforeToggle, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(structured));
+
+        var rawRule = new LocalRuleRecord
+        {
+            Id = "lr-2",
+            Name = "Raw Rules",
+            Enabled = true,
+            Mode = "text",
+            MatchType = "domain_suffix",
+            Target = "direct",
+            Rules = ["DOMAIN,a.com,DIRECT", "DOMAIN,b.com,DIRECT", "DOMAIN,c.com,DIRECT", "DOMAIN,d.com,DIRECT"]
+        };
+        var fpRawBase = RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(rawRule);
+        rawRule.Rules[3] = "DOMAIN,d-changed.com,DIRECT";
+        Assert.Equal(fpRawBase, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(rawRule));
+        rawRule.Rules[2] = "DOMAIN,c-changed.com,DIRECT";
+        Assert.NotEqual(fpRawBase, RuleCardRenderHelper.ComputeLocalRuleCardFingerprint(rawRule));
+
+        var remote = new CustomRuleSetMetadata
+        {
+            Id = "crs-1",
+            Name = "Remote Set",
+            Enabled = true,
+            Target = "proxy",
+            Count = 120,
+            Url = "https://example.com/rules.yaml",
+            Error = null,
+            AutoUpdateMinutes = 60,
+            MetadataRevision = 1,
+            ContentRevision = 1,
+            UpdatedAt = 1000
+        };
+        var fpRemoteBase = RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint(remote);
+        remote.Error = "timeout";
+        Assert.NotEqual(fpRemoteBase, RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint(remote));
+        remote.Error = null;
+        remote.Enabled = false;
+        Assert.NotEqual(fpRemoteBase, RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint(remote));
+        remote.Enabled = true;
+        remote.Count = 125;
+        Assert.NotEqual(fpRemoteBase, RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint(remote));
+    }
+
+    [Fact]
+    public void KeyedCardReconciler_HandlesNoOp_SingleEdit_Insert_Delete_Reorder_Empty_AndThemeLangInvalidation()
+    {
+        var reconciler = new KeyedCardReconciler<FakeRuleCard>();
+        var children = new List<object>();
+        var emptyShownCount = 0;
+
+        CardReconcileResult Run(List<LocalRuleRecord> items, RulesListRenderStamp stamp) =>
+            reconciler.Reconcile(
+                items,
+                stamp,
+                static r => r.Id,
+                RuleCardRenderHelper.ComputeLocalRuleCardFingerprint,
+                r => new FakeRuleCard(r.Id, r.Name),
+                static (card, r) => { card.Label = r.Name; card.UpdateCount++; },
+                (idx, card) => children.Insert(idx, card),
+                idx => children.RemoveAt(idx),
+                (fromIdx, toIdx) =>
+                {
+                    var el = children[fromIdx];
+                    children.RemoveAt(fromIdx);
+                    children.Insert(toIdx, el);
+                },
+                () => children.Clear(),
+                () => { emptyShownCount++; children.Add("EMPTY"); },
+                () => children.Count);
+
+        static LocalRuleRecord MakeRule(string id, string name, bool enabled = true) => new()
+        {
+            Id = id,
+            Name = name,
+            Enabled = enabled,
+            Mode = "structured",
+            MatchType = "domain_suffix",
+            Target = "proxy",
+            Values = [$"{id}.example.com"]
+        };
+
+        // 1. Initial render (empty -> shows empty panel)
+        var rEmpty = Run([], new("en", 1, 1, 1));
+        Assert.False(rEmpty.Skipped);
+        Assert.True(reconciler.ShowingEmpty);
+        Assert.Single(children);
+        Assert.Equal(1, emptyShownCount);
+
+        // 2. No-op refresh on empty list skips immediately
+        var rEmptySkip = Run([], new("en", 1, 1, 1));
+        Assert.True(rEmptySkip.Skipped);
+        Assert.Equal(1, emptyShownCount);
+
+        // 3. Transition from empty to 3 items
+        var items = new List<LocalRuleRecord> { MakeRule("r1", "One"), MakeRule("r2", "Two"), MakeRule("r3", "Three") };
+        var rInit = Run(items, new("en", 1, 1, 2));
+        Assert.False(rInit.Skipped);
+        Assert.False(rInit.FullRebuild);
+        Assert.Equal(3, rInit.Created);
+        Assert.Equal(0, rInit.Updated);
+        Assert.False(reconciler.ShowingEmpty);
+        Assert.Equal(3, children.Count);
+
+        var card1 = (FakeRuleCard)children[0];
+        var card2 = (FakeRuleCard)children[1];
+        var card3 = (FakeRuleCard)children[2];
+
+        // 4. Unchanged stamp -> O(1) skip
+        var rSkip = Run(items, new("en", 1, 1, 2));
+        Assert.True(rSkip.Skipped);
+        Assert.Equal(0, rSkip.Created + rSkip.Updated + rSkip.Removed + rSkip.Moved);
+
+        // 5. Single-item edit -> updates only card2 in place, preserves ReferenceEquals for all 3
+        items[1].Name = "Two Edited";
+        var rEdit = Run(items, new("en", 1, 1, 3));
+        Assert.False(rEdit.Skipped);
+        Assert.False(rEdit.FullRebuild);
+        Assert.Equal(0, rEdit.Created);
+        Assert.Equal(1, rEdit.Updated);
+        Assert.Equal(0, rEdit.Removed);
+        Assert.Equal(0, rEdit.Moved);
+        Assert.Same(card1, children[0]);
+        Assert.Same(card2, children[1]);
+        Assert.Same(card3, children[2]);
+        Assert.Equal(0, card1.UpdateCount);
+        Assert.Equal(1, card2.UpdateCount);
+        Assert.Equal("Two Edited", card2.Label);
+        Assert.Equal(0, card3.UpdateCount);
+
+        // 6. Insert new item in the middle -> creates only 1 card, preserves existing 3
+        items.Insert(1, MakeRule("r4", "Four"));
+        var rInsert = Run(items, new("en", 1, 1, 4));
+        Assert.Equal(1, rInsert.Created);
+        Assert.Equal(0, rInsert.Updated);
+        Assert.Equal(0, rInsert.Removed);
+        Assert.Equal(0, rInsert.Moved);
+        Assert.Equal(4, children.Count);
+        Assert.Same(card1, children[0]);
+        var card4 = (FakeRuleCard)children[1];
+        Assert.Same(card2, children[2]);
+        Assert.Same(card3, children[3]);
+
+        // 7. Delete item -> removes only 1 card, preserves remaining 3
+        items.RemoveAt(2); // removes r2
+        var rDelete = Run(items, new("en", 1, 1, 5));
+        Assert.Equal(0, rDelete.Created);
+        Assert.Equal(0, rDelete.Updated);
+        Assert.Equal(1, rDelete.Removed);
+        Assert.Equal(0, rDelete.Moved);
+        Assert.Equal(3, children.Count);
+        Assert.Same(card1, children[0]);
+        Assert.Same(card4, children[1]);
+        Assert.Same(card3, children[2]);
+
+        // 8. Reorder items -> moves without recreating cards
+        items = [items[2], items[0], items[1]]; // r3, r1, r4
+        var rReorder = Run(items, new("en", 1, 1, 6));
+        Assert.Equal(0, rReorder.Created);
+        Assert.Equal(0, rReorder.Updated);
+        Assert.Equal(0, rReorder.Removed);
+        Assert.True(rReorder.Moved > 0);
+        Assert.Same(card3, children[0]);
+        Assert.Same(card1, children[1]);
+        Assert.Same(card4, children[2]);
+
+        // 9. Language change -> full rebuild (fresh card instances)
+        var rLang = Run(items, new("zh", 1, 1, 6));
+        Assert.True(rLang.FullRebuild);
+        Assert.Equal(3, rLang.Created);
+        Assert.NotSame(card3, children[0]);
+        var card3Zh = (FakeRuleCard)children[0];
+
+        // 10. Theme change -> full rebuild (fresh card instances)
+        var rTheme = Run(items, new("zh", 2, 1, 6));
+        Assert.True(rTheme.FullRebuild);
+        Assert.Equal(3, rTheme.Created);
+        Assert.NotSame(card3Zh, children[0]);
+
+        // 11. Transition back to empty -> clears and shows empty panel
+        var rBackEmpty = Run([], new("zh", 2, 1, 7));
+        Assert.Equal(3, rBackEmpty.Removed);
+        Assert.True(reconciler.ShowingEmpty);
+        Assert.Single(children);
+        Assert.Equal("EMPTY", children[0]);
+    }
+
+    [Fact]
+    public void AppStore_CustomRuleSetsVersion_AndCounts_UpdateOnMutations()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"dart-rules-ver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppStore(tempDir);
+            Assert.Equal(0, store.LocalRulesCount);
+            Assert.Equal(0, store.CustomRuleSetsCount);
+            var v0 = store.CustomRuleSetsVersion;
+            var lrRev0 = store.LocalRulesRevision;
+
+            store.SaveLocalRule(new LocalRuleRecord
+            {
+                Id = "lr-a", Name = "A", Mode = "structured", MatchType = "domain_suffix", Target = "proxy", Values = ["a.com"]
+            });
+            Assert.Equal(1, store.LocalRulesCount);
+            Assert.True(store.LocalRulesRevision > lrRev0);
+            Assert.Equal(v0, store.CustomRuleSetsVersion);
+
+            store.SaveCustomRuleSet(new HydratedCustomRuleSet
+            {
+                Id = "crs-a", Name = "Set A", Url = "https://example.com/a.yaml", Target = "proxy", Enabled = true,
+                Rules = ["DOMAIN-SUFFIX,a.com,Proxy"]
+            });
+            Assert.Equal(1, store.CustomRuleSetsCount);
+            var v1 = store.CustomRuleSetsVersion;
+            Assert.True(v1 > v0);
+
+            Assert.True(store.TryBeginCustomRuleSetRefresh("crs-a", 123456, out var ticket));
+            Assert.True(store.TryCommitCustomRuleSetRefresh(ticket, ["DOMAIN-SUFFIX,b.com,Proxy"], null, 123457, out _, out _, out _));
+            var v2 = store.CustomRuleSetsVersion;
+            Assert.True(v2 > v1);
+
+            Assert.True(store.RemoveCustomRuleSet("crs-a"));
+            Assert.Equal(0, store.CustomRuleSetsCount);
+            Assert.True(store.CustomRuleSetsVersion > v2);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void RulesView_UsesKeyedReconciliation_NoSyncStaticList_AndNoFullRuleLineHashing_Regression()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var rulesSrc = File.ReadAllText(Path.Combine(dir!.FullName, "src", "Dart.App", "Views", "RulesView.cs"));
+
+        Assert.DoesNotContain("SyncStaticList(", rulesSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("foreach (var x in r.Rules)", rulesSrc, StringComparison.Ordinal);
+        Assert.DoesNotContain("foreach (var x in r.Values)", rulesSrc, StringComparison.Ordinal);
+
+        Assert.Contains("Ctrl.Store.LocalRulesRevision", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("Ctrl.Store.CustomRuleSetsVersion", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("Ctrl.Store.StoreEpoch", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("_localReconciler.ShouldSkip(", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("_remoteReconciler.ShouldSkip(", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("RuleCardRenderHelper.ComputeLocalRuleCardFingerprint", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("RuleCardRenderHelper.ComputeRemoteRuleSetCardFingerprint", rulesSrc, StringComparison.Ordinal);
+    }
 }

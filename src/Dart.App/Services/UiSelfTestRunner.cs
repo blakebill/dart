@@ -261,6 +261,68 @@ internal static class UiSelfTestRunner {
                         await rv.SelectSubTabForTestAsync("local"); await WaitUiSettleAsync(dq);
                         Require(rv.AuthoritativeLiveLoadCountForTest == loadsBeforeLocal,
                             $"Expected 0 live rule loads on local sub-tab switch (before={loadsBeforeLocal}, after={rv.AuthoritativeLiveLoadCountForTest})");
+                        try {
+                            var lrA = ctrl.Store.SaveLocalRule(new LocalRuleRecord {
+                                Id = "selftest-lr-a", Name = "SelfTest Rule A", Mode = "structured",
+                                MatchType = "domain_suffix", Target = "proxy", Enabled = true, Values = ["a.example.com"]
+                            });
+                            _ = ctrl.Store.SaveLocalRule(new LocalRuleRecord {
+                                Id = "selftest-lr-b", Name = "SelfTest Rule B", Mode = "structured",
+                                MatchType = "domain_suffix", Target = "direct", Enabled = true, Values = ["b.example.com"]
+                            });
+                            rv.RefreshStoreRulesForTest();
+                            var lrCardABefore = rv.GetLocalRuleCardForTest("selftest-lr-a");
+                            var lrCardBBefore = rv.GetLocalRuleCardForTest("selftest-lr-b");
+                            Require(lrCardABefore != null && lrCardBBefore != null,
+                                "Expected local rule cards to be realized before single-item edit");
+
+                            lrA.Enabled = false;
+                            lrA.Name = "SelfTest Rule A Edited";
+                            ctrl.Store.SaveLocalRule(lrA);
+                            rv.RefreshStoreRulesForTest();
+                            var lrCardAAfter = rv.GetLocalRuleCardForTest("selftest-lr-a");
+                            var lrCardBAfter = rv.GetLocalRuleCardForTest("selftest-lr-b");
+                            Require(ReferenceEquals(lrCardABefore, lrCardAAfter),
+                                "Expected edited local rule card to update in place (ReferenceEquals)");
+                            Require(ReferenceEquals(lrCardBBefore, lrCardBAfter),
+                                "Expected unchanged local rule card to preserve object identity (ReferenceEquals)");
+
+                            await rv.SelectSubTabForTestAsync("remote"); await WaitUiSettleAsync(dq);
+                            _ = ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet {
+                                Id = "selftest-crs-a", Name = "SelfTest Set A", Url = "https://example.com/a.yaml",
+                                Target = "proxy", Enabled = true, Rules = ["DOMAIN-SUFFIX,a.example.com,Proxy"]
+                            });
+                            _ = ctrl.Store.SaveCustomRuleSet(new HydratedCustomRuleSet {
+                                Id = "selftest-crs-b", Name = "SelfTest Set B", Url = "https://example.com/b.yaml",
+                                Target = "direct", Enabled = true, Rules = ["DOMAIN-SUFFIX,b.example.com,DIRECT"]
+                            });
+                            rv.RefreshStoreRulesForTest();
+                            var crsCardABefore = rv.GetRemoteRuleSetCardForTest("selftest-crs-a");
+                            var crsCardBBefore = rv.GetRemoteRuleSetCardForTest("selftest-crs-b");
+                            Require(crsCardABefore != null && crsCardBBefore != null,
+                                "Expected remote rule-set cards to be realized before refresh");
+
+                            Require(ctrl.Store.TryBeginCustomRuleSetRefresh("selftest-crs-a", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out var crsTicket),
+                                "Expected TryBeginCustomRuleSetRefresh to succeed for selftest-crs-a");
+                            Require(ctrl.Store.TryCommitCustomRuleSetRefresh(
+                                    crsTicket, ["DOMAIN-SUFFIX,a1.example.com,Proxy", "DOMAIN-SUFFIX,a2.example.com,Proxy"],
+                                    null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), out _, out _, out _),
+                                "Expected TryCommitCustomRuleSetRefresh to commit for selftest-crs-a");
+                            rv.RefreshStoreRulesForTest();
+                            var crsCardAAfter = rv.GetRemoteRuleSetCardForTest("selftest-crs-a");
+                            var crsCardBAfter = rv.GetRemoteRuleSetCardForTest("selftest-crs-b");
+                            Require(ReferenceEquals(crsCardABefore, crsCardAAfter),
+                                "Expected refreshed remote rule-set card to update in place (ReferenceEquals)");
+                            Require(ReferenceEquals(crsCardBBefore, crsCardBAfter),
+                                "Expected unchanged remote rule-set card to preserve object identity (ReferenceEquals)");
+                        } finally {
+                            ctrl.Store.RemoveLocalRule("selftest-lr-a");
+                            ctrl.Store.RemoveLocalRule("selftest-lr-b");
+                            ctrl.Store.RemoveCustomRuleSet("selftest-crs-a");
+                            ctrl.Store.RemoveCustomRuleSet("selftest-crs-b");
+                            await rv.SelectSubTabForTestAsync("local");
+                            rv.RefreshStoreRulesForTest();
+                        }
                         break;
                     case "conns" when win.CurrentShellPage is ConnectionsView cv:
                         await cv.ExerciseSubTabRecyclingForTestAsync(() => WaitUiSettleAsync(dq)); break;

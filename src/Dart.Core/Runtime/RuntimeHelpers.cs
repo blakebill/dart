@@ -881,3 +881,194 @@ public static class PolicyGroupRenderHelper {
         return hc.ToHashCode();
     }
 }
+
+public readonly record struct RulesListRenderStamp(string Lang, int ThemeKey, long StoreEpoch, long Revision);
+
+public readonly record struct CardReconcileResult(
+    int Created, int Updated, int Removed, int Moved, bool FullRebuild, bool Skipped);
+
+public static class RuleCardRenderHelper {
+    public const int LocalTextPreviewLimit = 3;
+    public const int LocalValuePreviewLimit = 4;
+
+    public static bool ShouldForceFullRebuild(RulesListRenderStamp? lastStamp, RulesListRenderStamp currentStamp) =>
+        !lastStamp.HasValue
+        || !string.Equals(lastStamp.Value.Lang, currentStamp.Lang, StringComparison.Ordinal)
+        || lastStamp.Value.ThemeKey != currentStamp.ThemeKey;
+
+    public static int ComputeLocalRuleCardFingerprint(LocalRuleRecord rule) {
+        var isText = string.Equals(rule.Mode, "text", StringComparison.Ordinal);
+        var entries = isText ? rule.Rules : rule.Values;
+        var count = entries.Count;
+        var previewLimit = Math.Min(count, isText ? LocalTextPreviewLimit : LocalValuePreviewLimit);
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(rule.Name, rule.Enabled, rule.Mode, rule.MatchType, rule.Target, count));
+        for (var i = 0; i < previewLimit; i++) hc.Add(entries[i]);
+        return hc.ToHashCode();
+    }
+
+    public static int ComputeRemoteRuleSetCardFingerprint(CustomRuleSetMetadata ruleSet) {
+        var hc = new HashCode();
+        hc.Add(HashCode.Combine(ruleSet.Name, ruleSet.Enabled, ruleSet.Target, ruleSet.Count, ruleSet.Url, ruleSet.Error));
+        hc.Add(HashCode.Combine(ruleSet.AutoUpdateMinutes, ruleSet.MetadataRevision, ruleSet.ContentRevision, ruleSet.UpdatedAt));
+        return hc.ToHashCode();
+    }
+}
+
+public sealed class KeyedCardReconciler<TCard> {
+    private readonly record struct CardEntry(int Fingerprint, TCard Card);
+
+    private readonly Dictionary<string, CardEntry> _entries = new(ScOrd);
+    private readonly List<string> _orderedIds = [];
+    private RulesListRenderStamp? _lastStamp;
+    private bool _showingEmpty;
+
+    public int Count => _orderedIds.Count;
+    public bool ShowingEmpty => _showingEmpty;
+    public RulesListRenderStamp? LastStamp => _lastStamp;
+
+    public bool ShouldSkip(RulesListRenderStamp stamp, int currentChildCount) =>
+        _lastStamp.HasValue && _lastStamp.Value == stamp && currentChildCount > 0;
+
+    public bool TryGetCard(string id, out TCard card) {
+        if (_entries.TryGetValue(id, out var entry)) {
+            card = entry.Card;
+            return true;
+        }
+        card = default!;
+        return false;
+    }
+
+    public CardReconcileResult Reconcile<TItem>(
+        IReadOnlyList<TItem> items,
+        RulesListRenderStamp stamp,
+        Func<TItem, string> getId,
+        Func<TItem, int> getFingerprint,
+        Func<TItem, TCard> createCard,
+        Action<TCard, TItem> updateCard,
+        Action<int, TCard> insertChild,
+        Action<int> removeChildAt,
+        Action<int, int> moveChild,
+        Action clearChildren,
+        Action showEmpty,
+        Func<int> getChildCount) {
+        if (ShouldSkip(stamp, getChildCount()))
+            return new(0, 0, 0, 0, FullRebuild: false, Skipped: true);
+
+        var forceFullRebuild = RuleCardRenderHelper.ShouldForceFullRebuild(_lastStamp, stamp);
+
+        if (items.Count == 0) {
+            var needsEmptyRender = !_showingEmpty || forceFullRebuild || _orderedIds.Count > 0 || getChildCount() == 0;
+            var removedCount = _orderedIds.Count;
+            if (needsEmptyRender) {
+                clearChildren();
+                _entries.Clear();
+                _orderedIds.Clear();
+                showEmpty();
+                _showingEmpty = true;
+            }
+            _lastStamp = stamp;
+            return new(0, 0, removedCount, 0, FullRebuild: forceFullRebuild && needsEmptyRender, Skipped: false);
+        }
+
+        if (forceFullRebuild) {
+            clearChildren();
+            _entries.Clear();
+            _orderedIds.Clear();
+            _showingEmpty = false;
+            var created = 0;
+            for (var i = 0; i < items.Count; i++) {
+                var item = items[i];
+                var id = getId(item);
+                if (_entries.ContainsKey(id)) continue;
+                var fp = getFingerprint(item);
+                var card = createCard(item);
+                insertChild(_orderedIds.Count, card);
+                _entries[id] = new(fp, card);
+                _orderedIds.Add(id);
+                created++;
+            }
+            _lastStamp = stamp;
+            return new(created, 0, 0, 0, FullRebuild: true, Skipped: false);
+        }
+
+        if (_showingEmpty) {
+            clearChildren();
+            _showingEmpty = false;
+        }
+
+        // Fast path: identical ID sequence (common case for single-item toggle, edit, or sync) — zero allocations.
+        if (_orderedIds.Count == items.Count) {
+            var sameOrder = true;
+            for (var i = 0; i < items.Count; i++) {
+                if (!Eq(_orderedIds[i], getId(items[i]))) { sameOrder = false; break; }
+            }
+            if (sameOrder) {
+                var fastUpdated = 0;
+                for (var i = 0; i < items.Count; i++) {
+                    var id = _orderedIds[i];
+                    var item = items[i];
+                    var fp = getFingerprint(item);
+                    var entry = _entries[id];
+                    if (entry.Fingerprint != fp) {
+                        updateCard(entry.Card, item);
+                        _entries[id] = entry with { Fingerprint = fp };
+                        fastUpdated++;
+                    }
+                }
+                _lastStamp = stamp;
+                return new(0, fastUpdated, 0, 0, FullRebuild: false, Skipped: false);
+            }
+        }
+
+        // General path: inserts, deletes, and/or reorders.
+        var desiredIds = new HashSet<string>(items.Count, ScOrd);
+        for (var i = 0; i < items.Count; i++) desiredIds.Add(getId(items[i]));
+
+        int createdCount = 0, updatedCount = 0, removedCount2 = 0, movedCount = 0;
+        for (var i = _orderedIds.Count - 1; i >= 0; i--) {
+            var existingId = _orderedIds[i];
+            if (!desiredIds.Contains(existingId)) {
+                removeChildAt(i);
+                _entries.Remove(existingId);
+                _orderedIds.RemoveAt(i);
+                removedCount2++;
+            }
+        }
+
+        var seenInPass = desiredIds.Count < items.Count ? new HashSet<string>(items.Count, ScOrd) : null;
+        var targetIdx = 0;
+        for (var i = 0; i < items.Count; i++) {
+            var item = items[i];
+            var id = getId(item);
+            if (seenInPass != null && !seenInPass.Add(id)) continue;
+            var fp = getFingerprint(item);
+            if (_entries.TryGetValue(id, out var existing)) {
+                if (existing.Fingerprint != fp) {
+                    updateCard(existing.Card, item);
+                    _entries[id] = existing with { Fingerprint = fp };
+                    updatedCount++;
+                }
+                if (!Eq(_orderedIds[targetIdx], id)) {
+                    var curIdx = _orderedIds.IndexOf(id, targetIdx + 1);
+                    if (curIdx > targetIdx) {
+                        _orderedIds.RemoveAt(curIdx);
+                        _orderedIds.Insert(targetIdx, id);
+                        moveChild(curIdx, targetIdx);
+                        movedCount++;
+                    }
+                }
+            } else {
+                var card = createCard(item);
+                insertChild(targetIdx, card);
+                _orderedIds.Insert(targetIdx, id);
+                _entries[id] = new(fp, card);
+                createdCount++;
+            }
+            targetIdx++;
+        }
+
+        _lastStamp = stamp;
+        return new(createdCount, updatedCount, removedCount2, movedCount, FullRebuild: false, Skipped: false);
+    }
+}

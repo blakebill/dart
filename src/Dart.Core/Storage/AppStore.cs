@@ -66,7 +66,7 @@ public sealed class AppStore {
     private readonly HashSet<string> _deferredProfileDeletes = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredRuleDeletes = new(SC.OrdinalIgnoreCase);
     private volatile ScalarSettings _scalars = new("zh", "system", 7890, false, "rule", false);
-    private long _customNodesVersion = 1, _storeMutationVersion = 1, _secretMaterialVersion = 1, _storeEpoch = 1;
+    private long _customNodesVersion = 1, _customRuleSetsVersion = 1, _storeMutationVersion = 1, _secretMaterialVersion = 1, _storeEpoch = 1;
     private long _remoteRuleSetReadCountForTest, _subscriptionCacheCloneCountForTest;
     private static int _txTimingRefCount;
     internal static bool EnableTransactionTimingForTest {
@@ -95,12 +95,15 @@ public sealed class AppStore {
     public bool CurrentUseBuiltinRules => _scalars.UseBuiltinRules;
     public bool HadExistingConfigOnLoad { get; private set; }
     public long CustomNodesVersion => Volatile.Read(ref _customNodesVersion);
+    public long CustomRuleSetsVersion => Volatile.Read(ref _customRuleSetsVersion);
     public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
     public long SecretMaterialVersion => Volatile.Read(ref _secretMaterialVersion);
     public long StoreEpoch => Volatile.Read(ref _storeEpoch);
     public long SettingsRevision => WithLock(static i => i.SettingsRevision);
     public long SelectionRevision => WithLock(static i => i.SelectionRevision);
     public long LocalRulesRevision => WithLock(static i => i.LocalRulesRevision);
+    public int LocalRulesCount => WithLock(static i => i.LocalRules.Count);
+    public int CustomRuleSetsCount => WithLock(static i => i.CustomRuleSets.Count);
     public bool IsBackupDegraded { get => Volatile.Read(ref field); private set => Volatile.Write(ref field, value); }
     public string RootDirectory { get; }
     internal bool HasCachedProfile => WithLock(_ => _cachedProfile.HasValue);
@@ -1712,6 +1715,7 @@ public sealed class AppStore {
             }
             var urlChanged = isNew ? !string.IsNullOrWhiteSpace(ex.Url) : !Eq(prevUrl, (ex.Url ?? "").Trim());
             PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                Interlocked.Increment(ref _customRuleSetsVersion);
                 if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
             });
         });
@@ -1764,14 +1768,14 @@ public sealed class AppStore {
                     (ex.Error, ex.PayloadFile, ex.Count) = (null, newFile, rules.Count);
                     ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs;
                     ex.ContentRevision++;
-                    PersistAndPublishWriteLocked(idx);
+                    PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
                 });
                 (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, rules, cloneList: true), RefreshCommitStatus.Committed);
                 return true;
             }
             ex.Error = error;
             ex.MetadataRevision++;
-            PersistAndPublishWriteLocked(idx);
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
             (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, prevRules, cloneList: true), RefreshCommitStatus.Committed);
             return true;
         });
@@ -1794,7 +1798,7 @@ public sealed class AppStore {
                 (ex.PayloadFile, ex.Count, ex.Error) = (newFile, rules.Count, rollbackContent.Error);
                 ex.UpdatedAt = rollbackContent.UpdatedAt > 0 ? rollbackContent.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs);
                 ex.ContentRevision++;
-                PersistAndPublishWriteLocked(idx);
+                PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
             });
             resOut = HydrateCrsEntry(ex, rules, cloneList: true);
             return true;
@@ -1806,7 +1810,10 @@ public sealed class AppStore {
     public bool RemoveCustomRuleSet(string id) => Transact(idx => {
         if (idx.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return false;
         idx.CustomRuleSets.Remove(e);
-        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _secretMaterialVersion));
+        PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+            Interlocked.Increment(ref _customRuleSetsVersion);
+            Interlocked.Increment(ref _secretMaterialVersion);
+        });
         TryPostCommit(() => DeletePayloadWriteLocked(RemoteRulesDirectory, e.PayloadFile));
         return true;
     });
@@ -2085,6 +2092,7 @@ public sealed class AppStore {
             PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
                 SyncScalarSettingsLocked();
                 Interlocked.Increment(ref _customNodesVersion);
+                Interlocked.Increment(ref _customRuleSetsVersion);
                 Interlocked.Increment(ref _secretMaterialVersion);
                 Interlocked.Increment(ref _storeEpoch);
                 _cachedProfile = null;

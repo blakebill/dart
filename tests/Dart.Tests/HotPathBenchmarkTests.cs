@@ -2941,4 +2941,152 @@ public sealed class HotPathBenchmarkTests : IDisposable
         Assert.Equal(0, readsAfter - readsBefore);
         _output.WriteLine(md.ToString());
     }
+
+    private static HydratedSubscription BuildSyntheticDnsProfile(int nodeCount, int policyCount, int hostCount)
+    {
+        var nodes = new List<ProxyNode>(nodeCount);
+        for (var i = 0; i < nodeCount; i++)
+        {
+            var server = i % 5 == 0
+                ? $"alias-{i % Math.Max(1, hostCount / 3)}.edge.internal"
+                : $"node-{i}.edge{i % 25}.corp.example";
+            nodes.Add(new ProxyNode
+            {
+                Name = $"Node-{i:D4}",
+                Type = "trojan",
+                Server = server,
+                Port = 443,
+                Password = $"pw-{i}"
+            });
+        }
+
+        var nsPolicies = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var psPolicies = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        for (var i = 0; i < policyCount; i++)
+        {
+            var privDns = $"https://dns{i % 8}.corp.internal/dns-query";
+            var pubDns = "https://223.5.5.5/dns-query";
+            var key = i % 20 == 19
+                ? $"api-*.cdn{i}.example.org"
+                : (i % 4) switch
+                {
+                    0 => $"+.svc{i}.corp.internal,exact-{i}.svc.internal",
+                    1 => $"*.edge{i}.corp.example,.zone{i}.corp.example",
+                    2 => $"+.partner{i}.example.net",
+                    _ => $"node-{i}.edge{i % 25}.corp.example"
+                };
+            nsPolicies[key] = i % 3 == 0 ? [privDns] : [pubDns];
+            if (i < policyCount / 5)
+            {
+                psPolicies[$"+.ps{i}.corp.internal,*.ps-edge{i}.corp.example"] = [privDns];
+            }
+        }
+
+        var hosts = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var aliasBuckets = Math.Max(1, hostCount / 3);
+        for (var i = 0; i < hostCount; i++)
+        {
+            if (i < aliasBuckets)
+            {
+                hosts[$"alias-{i}.edge.internal"] = [$"hop1-{i}.edge.internal"];
+            }
+            else if (i < aliasBuckets * 2)
+            {
+                var idx = i - aliasBuckets;
+                hosts[$"*.hop1-{idx}.edge.internal"] = [$"origin-{idx}.edge.internal"];
+                hosts[$"hop1-{idx}.edge.internal"] = idx % 2 == 0
+                    ? [$"10.10.{idx / 250}.{(idx % 250) + 1}"]
+                    : [$"origin-{idx}.edge.internal"];
+            }
+            else
+            {
+                var idx = i - aliasBuckets * 2;
+                var pat = (idx % 4) switch
+                {
+                    0 => $"+.static{idx}.corp.internal",
+                    1 => $"*.static-sub{idx}.corp.internal",
+                    2 => $".dot-static{idx}.corp.internal",
+                    _ => $"host-{idx}.static.corp.internal"
+                };
+                hosts[pat] = [$"10.20.{idx / 250}.{(idx % 250) + 1}"];
+            }
+        }
+
+        return new HydratedSubscription
+        {
+            Id = $"dns-bench-{nodeCount}-{policyCount}-{hostCount}",
+            Name = "DNS Bench Profile",
+            Format = "clash",
+            Nodes = nodes,
+            ClashDns = new ProfileDnsConfig
+            {
+                DefaultNameserver = ["223.5.5.5", "119.29.29.29"],
+                ProxyServerNameserver = ["https://dns0.corp.internal/dns-query"],
+                Nameserver = ["https://dns1.corp.internal/dns-query", "https://223.5.5.5/dns-query"],
+                ProxyServerNameserverPolicy = psPolicies,
+                NameserverPolicy = nsPolicies
+            },
+            ClashHosts = hosts
+        };
+    }
+
+    [Fact]
+    public void DnsIndexingAndCache_LargeProfile_ScalesLinearlyAndCachesDescribeEffectiveDns()
+    {
+        var smallProfile = BuildSyntheticDnsProfile(nodeCount: 100, policyCount: 40, hostCount: 30);
+        var largeProfile = BuildSyntheticDnsProfile(nodeCount: 500, policyCount: 200, hostCount: 150);
+
+        var settings = new AppSettings
+        {
+            UseBuiltinRules = false,
+            EnableTun = true,
+            UseProfileDns = true,
+            EnableDnsOverride = false,
+            ClashMode = "rule"
+        };
+        var opts = new CoreConfigBuildOptions { Settings = settings, HasGeoData = true };
+
+        BuiltCoreConfig? smallBuilt = null;
+        BuiltCoreConfig? largeBuilt = null;
+        var smallBuildMs = MeasureMedianMs(() => smallBuilt = CoreConfigBuilder.Build(smallProfile, opts), warmup: 1, runs: 5);
+        var largeBuildMs = MeasureMedianMs(() => largeBuilt = CoreConfigBuilder.Build(largeProfile, opts), warmup: 1, runs: 5);
+
+        Assert.NotNull(smallBuilt);
+        Assert.NotNull(largeBuilt);
+        Assert.Equal(500, largeBuilt!.GeneratedNodes);
+
+        var queryHosts = Enumerable.Range(0, 50)
+            .Select(i => (i % 5) switch
+            {
+                0 => $"app.svc{i * 3}.corp.internal",
+                1 => $"sub.edge{i * 2}.corp.example",
+                2 => $"alias-{i % 50}.edge.internal",
+                3 => $"api-v{i}.cdn{i * 3 + 4}.example.org",
+                _ => $"node-{i * 5}.edge{(i * 5) % 25}.corp.example"
+            })
+            .ToArray();
+
+        // Warm once to populate snapshot cache, then measure 50 repeated DescribeEffectiveDnsForHost calls
+        (string Resolver, string Detour, string? ProfilePrivateServer) lastDns = default;
+        _ = CoreConfigBuilder.DescribeEffectiveDnsForHost(largeProfile, settings, queryHosts[0], "DIRECT");
+        var cacheBuildsBefore = CoreConfigBuilder.EffectiveDnsCacheBuildCount;
+        var describe50Ms = MeasureMedianMs(() =>
+        {
+            for (var i = 0; i < queryHosts.Length; i++)
+                lastDns = CoreConfigBuilder.DescribeEffectiveDnsForHost(largeProfile, settings, queryHosts[i], "DIRECT");
+        }, warmup: 1, runs: 7);
+        var cacheBuildsDelta = CoreConfigBuilder.EffectiveDnsCacheBuildCount - cacheBuildsBefore;
+
+        var scaleRatio = largeBuildMs / Math.Max(0.001, smallBuildMs);
+        var perCallMs = describe50Ms / queryHosts.Length;
+        _output.WriteLine(
+            $"DNS Bench | smallBuild(100/40/30)={smallBuildMs:0.000}ms | largeBuild(500/200/150)={largeBuildMs:0.000}ms | " +
+            $"ratio={scaleRatio:0.00}x | describe50={describe50Ms:0.000}ms ({perCallMs:0.0000}ms/call) | rebuilds={cacheBuildsDelta} | last={lastDns.Resolver}");
+
+        Assert.Equal(0, cacheBuildsDelta);
+        Assert.True(scaleRatio < 12.0,
+            $"Expected near-linear scaling for 5x larger DNS profile, got {scaleRatio:0.00}x (small={smallBuildMs:0.000}ms, large={largeBuildMs:0.000}ms).");
+        Assert.True(perCallMs < 1.0,
+            $"Expected sub-millisecond median DescribeEffectiveDnsForHost latency, got {perCallMs:0.0000}ms/call (50 calls={describe50Ms:0.000}ms).");
+    }
 }

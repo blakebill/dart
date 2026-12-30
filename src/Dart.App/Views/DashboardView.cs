@@ -714,6 +714,7 @@ public sealed partial class DashboardView : ShellPageBase {
         SmartInspectResponse? smartSnap = null;
         HaloHealthResponse? haloHealth = null;
         HaloPerformanceResponse? haloPerf = null;
+        List<ProxyNode> allNodes;
         if (st.Running) {
             static async Task<T?> SafeGet<T>(Func<Task<T>> fn) where T : class? {
                 try { return await fn(); } catch { return null; }
@@ -723,13 +724,16 @@ public sealed partial class DashboardView : ShellPageBase {
             var smartTask = SafeGet(() => Ctrl.GetSmartInspectAsync(16));
             var healthTask = hasHalo ? SafeGet(() => Ctrl.GetHaloHealthAsync()) : Task.FromResult<HaloHealthResponse?>(null);
             var perfTask = hasHalo ? SafeGet(() => Ctrl.GetHaloPerformanceAsync()) : Task.FromResult<HaloPerformanceResponse?>(null);
-            await Task.WhenAll(connTask, smartTask, healthTask, perfTask);
+            var nodesTask = Ctrl.GetAllDisplayNodesAsync();
+            await Task.WhenAll(connTask, smartTask, healthTask, perfTask, nodesTask);
             connSnap = connTask.Result;
             smartSnap = smartTask.Result ?? Ctrl.PeekSmartInspect();
             haloHealth = healthTask.Result;
             haloPerf = perfTask.Result;
+            allNodes = nodesTask.Result;
+        } else {
+            allNodes = await Ctrl.GetAllDisplayNodesAsync();
         }
-        var allNodes = await Ctrl.GetAllDisplayNodesAsync();
         if (seq != RefreshSeq || !IsPageActive) return;
         (_smartInspect, _haloHealth, _haloPerf) = st.Running ? (smartSnap, haloHealth, haloPerf) : (null, null, null);
         _entranceTrafficFlushTimer?.Stop();

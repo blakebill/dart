@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -47,6 +48,8 @@ public sealed class AppStore {
     public const int MaxIdLength = 256;
     public const int MaxSubscriptions = 500;
     public const int MaxCustomRuleSets = 2000;
+    public const int DefaultMaxCachedRuleSetEntries = MaxCustomRuleSets;
+    public const long DefaultMaxCachedRuleSetLines = 500_000;
     public const int MaxLocalRules = 10_000;
     public const int MaxCustomNodes = 2000;
     public const int MaxTotalSubscriptionNodes = 100_000;
@@ -56,11 +59,18 @@ public sealed class AppStore {
     private static readonly SearchValues<char> PayloadStemChars =
         SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
     private sealed record ScalarSettings(string Language, string Theme, int MixedPort, bool EnableTun, string ClashMode, bool UseBuiltinRules);
+    private sealed record CachedRuleSetPayload(
+        string Id, long ObjectGeneration, long ContentRevision, string? PayloadFile, ImmutableArray<string> Rules);
 
     private readonly Lock _gate = new();
     private readonly Lock _writeGate = new();
     private AppStoreIndex _index = new() { SchemaVersion = CurrentSchemaVersion };
     private (string Id, HydratedSubscription Sub)? _cachedProfile;
+    private readonly Dictionary<string, LinkedListNode<CachedRuleSetPayload>> _ruleSetPayloadCache = new(SC.Ordinal);
+    private readonly LinkedList<CachedRuleSetPayload> _ruleSetPayloadLru = new();
+    private long _cachedRuleSetLineCount;
+    private int _maxCachedRuleSetEntries = DefaultMaxCachedRuleSetEntries;
+    private long _maxCachedRuleSetLines = DefaultMaxCachedRuleSetLines;
     private HashSet<string> _backupReferencedFiles = new(SC.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _pinnedSnapshotFiles = new(SC.OrdinalIgnoreCase);
     private readonly HashSet<string> _deferredProfileDeletes = new(SC.OrdinalIgnoreCase);
@@ -108,6 +118,16 @@ public sealed class AppStore {
     public string RootDirectory { get; }
     internal bool HasCachedProfile => WithLock(_ => _cachedProfile.HasValue);
     internal string? CachedProfileIdForTest => WithLock(_ => _cachedProfile?.Id);
+    internal int CachedRuleSetCountForTest => WithLock(_ => _ruleSetPayloadCache.Count);
+    internal long CachedRuleSetLineCountForTest => WithLock(_ => _cachedRuleSetLineCount);
+    internal int MaxCachedRuleSetEntriesForTest {
+        get => WithLock(_ => _maxCachedRuleSetEntries);
+        set { lock (_gate) _maxCachedRuleSetEntries = value; }
+    }
+    internal long MaxCachedRuleSetLinesForTest {
+        get => WithLock(_ => _maxCachedRuleSetLines);
+        set { lock (_gate) _maxCachedRuleSetLines = value; }
+    }
     internal int PinnedSnapshotFileCount => WithLock(_ => _pinnedSnapshotFiles.Count);
     internal long RemoteRuleSetReadCountForTest => Volatile.Read(ref _remoteRuleSetReadCountForTest);
     internal long SubscriptionCacheCloneCountForTest => Volatile.Read(ref _subscriptionCacheCloneCountForTest);
@@ -315,7 +335,93 @@ public sealed class AppStore {
 
     public void PruneOrphanPayloads() { lock (_writeGate) PruneOrphanPayloadsWriteLocked(); }
     internal List<string> GetReferencedPayloadFiles() => WithLock<List<string>>(static i => [.. CollectReferencedPayloadFiles(i)]);
-    public void TrimMemoryCache() { lock (_gate) _cachedProfile = null; }
+    public void TrimMemoryCache() {
+        lock (_gate) {
+            _cachedProfile = null;
+            ClearCachedRuleSetPayloadsLocked();
+        }
+    }
+
+    private static ImmutableArray<string> ToImmutableRules(List<string>? rules) =>
+        rules is not { Count: > 0 } ? [] : [.. rules];
+
+    private static bool MatchesRuleSetIdentity(CustomRuleSetIndexEntry current, CustomRuleSetIndexEntry snapshot) =>
+        current.ObjectGeneration == snapshot.ObjectGeneration
+        && current.ContentRevision == snapshot.ContentRevision
+        && EqI(current.PayloadFile, snapshot.PayloadFile);
+
+    private bool TryGetCachedRuleSetPayloadLocked(CustomRuleSetIndexEntry entry, out ImmutableArray<string> rules) {
+        if (_ruleSetPayloadCache.TryGetValue(entry.Id, out var node)) {
+            var cached = node.Value;
+            if (cached.ObjectGeneration == entry.ObjectGeneration
+                && cached.ContentRevision == entry.ContentRevision
+                && EqI(cached.PayloadFile, entry.PayloadFile)) {
+                if (node != _ruleSetPayloadLru.First) {
+                    _ruleSetPayloadLru.Remove(node);
+                    _ruleSetPayloadLru.AddFirst(node);
+                }
+                rules = cached.Rules;
+                return true;
+            }
+            _ruleSetPayloadCache.Remove(entry.Id);
+            _ruleSetPayloadLru.Remove(node);
+            _cachedRuleSetLineCount -= cached.Rules.Length;
+        }
+        rules = default;
+        return false;
+    }
+
+    private void PutCachedRuleSetPayloadLocked(CustomRuleSetIndexEntry entry, ImmutableArray<string> rules) {
+        var normalized = rules.IsDefault ? [] : rules;
+        EvictCachedRuleSetPayloadLocked(entry.Id);
+        var maxEntries = _maxCachedRuleSetEntries;
+        var maxLines = _maxCachedRuleSetLines;
+        if (maxEntries <= 0 || maxLines < 0 || normalized.Length > maxLines) return;
+        while ((_ruleSetPayloadCache.Count >= maxEntries || _cachedRuleSetLineCount + normalized.Length > maxLines)
+            && _ruleSetPayloadLru.Last is { } tail) {
+            _ruleSetPayloadLru.RemoveLast();
+            _ruleSetPayloadCache.Remove(tail.Value.Id);
+            _cachedRuleSetLineCount -= tail.Value.Rules.Length;
+        }
+        var node = _ruleSetPayloadLru.AddFirst(
+            new CachedRuleSetPayload(entry.Id, entry.ObjectGeneration, entry.ContentRevision, entry.PayloadFile, normalized));
+        _ruleSetPayloadCache[entry.Id] = node;
+        _cachedRuleSetLineCount += normalized.Length;
+    }
+
+    private void EvictCachedRuleSetPayloadLocked(string id) {
+        if (_ruleSetPayloadCache.Remove(id, out var node)) {
+            _ruleSetPayloadLru.Remove(node);
+            _cachedRuleSetLineCount -= node.Value.Rules.Length;
+        }
+    }
+
+    private void ClearCachedRuleSetPayloadsLocked() {
+        _ruleSetPayloadCache.Clear();
+        _ruleSetPayloadLru.Clear();
+        _cachedRuleSetLineCount = 0;
+    }
+
+    private void PopulateCachedRuleSetPayloadsLocked(
+        long storeEpoch, List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> Rules)> crsToCache) {
+        if (Volatile.Read(ref _storeEpoch) != storeEpoch) return;
+        var currentList = _index.CustomRuleSets;
+        if (currentList.Count == 0) return;
+        if (crsToCache.Count <= 4) {
+            foreach (var (entry, rules) in crsToCache) {
+                if (currentList.FirstOrDefault(c => c.Id == entry.Id) is { } cur
+                    && MatchesRuleSetIdentity(cur, entry))
+                    PutCachedRuleSetPayloadLocked(cur, rules);
+            }
+            return;
+        }
+        var byId = new Dictionary<string, CustomRuleSetIndexEntry>(currentList.Count, SC.Ordinal);
+        foreach (var cur in currentList) byId[cur.Id] = cur;
+        foreach (var (entry, rules) in crsToCache) {
+            if (byId.TryGetValue(entry.Id, out var cur) && MatchesRuleSetIdentity(cur, entry))
+                PutCachedRuleSetPayloadLocked(cur, rules);
+        }
+    }
 
     private bool RepairIndex(AppStoreIndex idx) {
         var ch = false;
@@ -816,8 +922,9 @@ public sealed class AppStore {
 
     private void FinishSnapshotHydration(
         long storeEpoch, SubscriptionIndexEntry? subEntry, HydratedSubscription? hydratedForCache, List<string>? pinnedFiles,
-        bool cloneForCache = true, bool preserveExistingCache = true) {
-        if (pinnedFiles is not { Count: > 0 } && hydratedForCache == null) return;
+        bool cloneForCache = true, bool preserveExistingCache = true,
+        List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> Rules)>? crsToCache = null) {
+        if (pinnedFiles is not { Count: > 0 } && hydratedForCache == null && crsToCache is not { Count: > 0 }) return;
         var cachedCopy = hydratedForCache == null
             ? null
             : (cloneForCache ? hydratedForCache.Clone(false) : hydratedForCache);
@@ -827,6 +934,7 @@ public sealed class AppStore {
                 && (!preserveExistingCache || _cachedProfile?.Id != subEntry.Id)
                 && IsSubscriptionSnapshotStillCurrentLocked(_index, subEntry.Id, storeEpoch, subEntry))
                 _cachedProfile = (subEntry.Id, cachedCopy);
+            if (crsToCache is { Count: > 0 }) PopulateCachedRuleSetPayloadsLocked(storeEpoch, crsToCache);
             if (pinnedFiles is { Count: > 0 }) toDelete = UnpinSnapshotFilesLocked(pinnedFiles);
         }
         ExecuteDeferredPayloadDeletes(toDelete);
@@ -853,11 +961,12 @@ public sealed class AppStore {
         SubscriptionIndexEntry? activeSubToHydrate = null;
         List<CustomNodeRecord> enabledCustomNodes;
         List<LocalRuleRecord> localRules;
-        List<CustomRuleSetIndexEntry> enabledCrsEntries;
+        List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> CachedRules, bool NeedsRead)> enabledCrsWork;
         List<EnabledRuleSetStamp> enabledCrsStamps;
         AppSettings settings;
         ManagedNodeOverride? nodeOverride;
         List<string>? pinnedFiles = null;
+        List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> Rules)>? crsToCache = null;
 
         try {
             BeforeSnapshotLockHookForTest?.Invoke();
@@ -890,15 +999,20 @@ public sealed class AppStore {
                     foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
                     localRules = new List<LocalRuleRecord>(idx.LocalRules.Count);
                     foreach (var r in idx.LocalRules) localRules.Add(r.Clone());
-                    enabledCrsEntries = [];
+                    enabledCrsWork = [];
                     enabledCrsStamps = [];
                     foreach (var c in idx.CustomRuleSets) {
                         if (!c.Enabled) continue;
-                        enabledCrsEntries.Add(CloneCrsEntry(c));
+                        var cloned = CloneCrsEntry(c);
                         enabledCrsStamps.Add(new(c.Id, c.ObjectGeneration, c.ContentRevision, c.Target));
-                        if (IsValidPayloadFileName(c.PayloadFile, "json")) {
-                            pinnedFiles ??= [];
-                            PinSnapshotFileLocked(c.PayloadFile, pinnedFiles);
+                        if (TryGetCachedRuleSetPayloadLocked(c, out var cachedRules)) {
+                            enabledCrsWork.Add((cloned, cachedRules, false));
+                        } else {
+                            enabledCrsWork.Add((cloned, default, true));
+                            if (IsValidPayloadFileName(c.PayloadFile, "json")) {
+                                pinnedFiles ??= [];
+                                PinSnapshotFileLocked(c.PayloadFile, pinnedFiles);
+                            }
                         }
                     }
                     settings = (candidateSettings ?? idx.Settings).Clone();
@@ -916,10 +1030,20 @@ public sealed class AppStore {
                 hydratedForCache = activeSub;
             }
 
-            var enabledRuleSets = new List<HydratedCustomRuleSet>(enabledCrsEntries.Count);
-            foreach (var e in enabledCrsEntries) {
-                var rules = ReadJsonPayload(RemoteRulesDirectory, e.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
-                enabledRuleSets.Add(HydrateCrsEntry(e, rules));
+            var enabledRuleSets = new List<HydratedCustomRuleSet>(enabledCrsWork.Count);
+            foreach (var (e, cachedRules, needsRead) in enabledCrsWork) {
+                if (!needsRead) {
+                    enabledRuleSets.Add(HydrateCrsEntry(e, cachedRules));
+                    continue;
+                }
+                var loaded = ReadJsonPayload(RemoteRulesDirectory, e.PayloadFile, J.Default.CustomRuleSetPayload);
+                if (loaded != null) {
+                    var rulesList = loaded.Rules ?? [];
+                    (crsToCache ??= []).Add((e, ToImmutableRules(rulesList)));
+                    enabledRuleSets.Add(HydrateCrsEntry(e, rulesList));
+                } else {
+                    enabledRuleSets.Add(HydrateCrsEntry(e, []));
+                }
             }
 
             return new(
@@ -927,7 +1051,7 @@ public sealed class AppStore {
                 enabledCustomNodes, localRules, enabledRuleSets, enabledCrsStamps,
                 settings, selectedNode, nodeOverride, lockWaitMs, lockHoldMs);
         } finally {
-            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
+            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles, crsToCache: crsToCache);
         }
     }
 
@@ -1617,6 +1741,15 @@ public sealed class AppStore {
         return hydrated;
     }
 
+    private static HydratedCustomRuleSet HydrateCrsEntry(
+        CustomRuleSetIndexEntry entry, ImmutableArray<string> rules) {
+        List<string> list = rules.IsDefaultOrEmpty ? [] : [.. rules];
+        HydratedCustomRuleSet hydrated = new() { Rules = list };
+        entry.CopyMetadataTo(hydrated);
+        hydrated.Count = list.Count;
+        return hydrated;
+    }
+
     public List<CustomRuleSetMetadata> ListCustomRuleSets() => WithLock(static i => i.CustomRuleSets.Select(static c => {
         CustomRuleSetMetadata m = new();
         c.CopyMetadataTo(m); return m;
@@ -1625,42 +1758,75 @@ public sealed class AppStore {
     public HydratedCustomRuleSet? GetCustomRuleSet(string id) {
         if (string.IsNullOrWhiteSpace(id)) return null;
         CustomRuleSetIndexEntry entry;
-        List<string> pinnedFiles;
+        ImmutableArray<string> cachedRules = default;
+        bool hasCached;
+        long snapshotEpoch = 0;
+        List<string>? pinnedFiles = null;
         lock (_gate) {
             if (_index.CustomRuleSets.FirstOrDefault(c => c.Id == id) is not { } e) return null;
             entry = CloneCrsEntry(e);
-            pinnedFiles = new List<string>(1);
-            PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+            hasCached = TryGetCachedRuleSetPayloadLocked(e, out cachedRules);
+            if (!hasCached) {
+                snapshotEpoch = Volatile.Read(ref _storeEpoch);
+                pinnedFiles = new List<string>(1);
+                PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+            }
         }
+        if (hasCached) return HydrateCrsEntry(entry, cachedRules);
+        List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> Rules)>? crsToCache = null;
         try {
-            var rules = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
-            return HydrateCrsEntry(entry, rules);
+            var loaded = ReadJsonPayload(RemoteRulesDirectory, entry.PayloadFile, J.Default.CustomRuleSetPayload);
+            if (loaded != null) {
+                var rulesList = loaded.Rules ?? [];
+                crsToCache = [(entry, ToImmutableRules(rulesList))];
+                return HydrateCrsEntry(entry, rulesList);
+            }
+            return HydrateCrsEntry(entry, []);
         } finally {
-            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
+            FinishSnapshotHydration(snapshotEpoch, null, null, pinnedFiles, crsToCache: crsToCache);
         }
     }
 
     public List<string> GetCustomRuleSetPreviewRules(int maxLines, bool enabledOnly = true, CancellationToken ct = default) {
         if (maxLines <= 0) return [];
-        List<string?> payloadFiles;
-        List<string> pinnedFiles;
+        long snapshotEpoch;
+        List<(CustomRuleSetIndexEntry? Entry, ImmutableArray<string> CachedRules, bool HasCached)> work;
+        List<string>? pinnedFiles = null;
         lock (_gate) {
-            payloadFiles = [];
-            pinnedFiles = [];
+            snapshotEpoch = Volatile.Read(ref _storeEpoch);
+            work = [];
             foreach (var e in _index.CustomRuleSets) {
                 if (enabledOnly && !e.Enabled) continue;
-                payloadFiles.Add(e.PayloadFile);
-                PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+                if (TryGetCachedRuleSetPayloadLocked(e, out var cachedRules)) {
+                    work.Add((null, cachedRules, true));
+                } else {
+                    work.Add((CloneCrsEntry(e), default, false));
+                    if (IsValidPayloadFileName(e.PayloadFile, "json")) {
+                        pinnedFiles ??= [];
+                        PinSnapshotFileLocked(e.PayloadFile, pinnedFiles);
+                    }
+                }
             }
         }
-        if (payloadFiles.Count == 0) return [];
+        if (work.Count == 0) return [];
+        List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> Rules)>? crsToCache = null;
         try {
             List<string> preview = new(Math.Min(maxLines, 80));
-            foreach (var payloadFile in payloadFiles) {
+            foreach (var (entry, cachedRules, hasCached) in work) {
                 if (preview.Count >= maxLines) break;
                 ct.ThrowIfCancellationRequested();
-                var rules = ReadJsonPayload(RemoteRulesDirectory, payloadFile, J.Default.CustomRuleSetPayload)?.Rules;
-                if (rules is not { Count: > 0 }) continue;
+                if (hasCached) {
+                    if (cachedRules.IsDefaultOrEmpty) continue;
+                    for (var i = 0; i < cachedRules.Length && preview.Count < maxLines; i++) {
+                        var raw = cachedRules[i];
+                        if (!string.IsNullOrWhiteSpace(raw)) preview.Add(raw);
+                    }
+                    continue;
+                }
+                var loaded = ReadJsonPayload(RemoteRulesDirectory, entry!.PayloadFile, J.Default.CustomRuleSetPayload);
+                if (loaded == null) continue;
+                var rules = loaded.Rules ?? [];
+                (crsToCache ??= []).Add((entry, ToImmutableRules(rules)));
                 for (var i = 0; i < rules.Count && preview.Count < maxLines; i++) {
                     var raw = rules[i];
                     if (!string.IsNullOrWhiteSpace(raw)) preview.Add(raw);
@@ -1668,7 +1834,7 @@ public sealed class AppStore {
             }
             return preview;
         } finally {
-            if (pinnedFiles.Count > 0) UnpinSnapshotFiles(pinnedFiles);
+            FinishSnapshotHydration(snapshotEpoch, null, null, pinnedFiles, crsToCache: crsToCache);
         }
     }
 
@@ -1714,9 +1880,11 @@ public sealed class AppStore {
                     srcChanged ? prevSrcRev + 1 : prevSrcRev, !EqI(oldFile, newFile) ? prevContentRev + 1 : prevContentRev);
             }
             var urlChanged = isNew ? !string.IsNullOrWhiteSpace(ex.Url) : !Eq(prevUrl, (ex.Url ?? "").Trim());
+            var cachedRules = ToImmutableRules(crs.Rules);
             PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
                 Interlocked.Increment(ref _customRuleSetsVersion);
                 if (urlChanged) Interlocked.Increment(ref _secretMaterialVersion);
+                PutCachedRuleSetPayloadLocked(ex, cachedRules);
             });
         });
         return HydrateCrsEntry(ex!, crs.Rules, cloneList: true);
@@ -1761,22 +1929,45 @@ public sealed class AppStore {
                 ex.ObjectGeneration, tk.ObjectGeneration, ex.ContentRevision, tk.ContentRevision,
                 ex.SourceRevision, tk.SourceRevision, sourceMatches);
             if (check != RefreshCommitStatus.Committed) { st = check; return false; }
-            var prevRules = ReadJsonPayload(RemoteRulesDirectory, ex.PayloadFile, J.Default.CustomRuleSetPayload)?.Rules ?? [];
-            var prevHydrated = HydrateCrsEntry(ex, prevRules, cloneList: true);
+            ImmutableArray<string> cachedPrevRules = default;
+            bool hasCachedPrev;
+            lock (_gate) hasCachedPrev = TryGetCachedRuleSetPayloadLocked(ex, out cachedPrevRules);
+            List<string>? diskPrevRules = null;
+            bool loadedPrevFromDisk = false;
+            HydratedCustomRuleSet prevHydrated;
+            if (hasCachedPrev) {
+                prevHydrated = HydrateCrsEntry(ex, cachedPrevRules);
+            } else {
+                var loadedPrev = ReadJsonPayload(RemoteRulesDirectory, ex.PayloadFile, J.Default.CustomRuleSetPayload);
+                loadedPrevFromDisk = loadedPrev != null;
+                diskPrevRules = loadedPrev?.Rules ?? [];
+                prevHydrated = HydrateCrsEntry(ex, diskPrevRules, cloneList: true);
+            }
             if (error == null && rules != null) {
+                var nextCachedRules = ToImmutableRules(rules);
                 CommitStagedCrsPayloadWriteLocked(ex.Id, ex.PayloadFile, rules, newFile => {
                     (ex.Error, ex.PayloadFile, ex.Count) = (null, newFile, rules.Count);
                     ex.UpdatedAt = updatedAt > 0 ? updatedAt : NowMs;
                     ex.ContentRevision++;
-                    PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
+                    PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                        Interlocked.Increment(ref _customRuleSetsVersion);
+                        PutCachedRuleSetPayloadLocked(ex, nextCachedRules);
+                    });
                 });
                 (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, rules, cloneList: true), RefreshCommitStatus.Committed);
                 return true;
             }
             ex.Error = error;
             ex.MetadataRevision++;
-            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
-            (prevOut, savedOut, st) = (prevHydrated, HydrateCrsEntry(ex, prevRules, cloneList: true), RefreshCommitStatus.Committed);
+            var prevToCache = !hasCachedPrev && loadedPrevFromDisk ? ToImmutableRules(diskPrevRules) : default;
+            PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                Interlocked.Increment(ref _customRuleSetsVersion);
+                if (!hasCachedPrev && loadedPrevFromDisk) PutCachedRuleSetPayloadLocked(ex, prevToCache);
+            });
+            var savedOnError = hasCachedPrev
+                ? HydrateCrsEntry(ex, cachedPrevRules)
+                : HydrateCrsEntry(ex, diskPrevRules!, cloneList: true);
+            (prevOut, savedOut, st) = (prevHydrated, savedOnError, RefreshCommitStatus.Committed);
             return true;
         });
         (status, previous, saved) = (st, prevOut, savedOut);
@@ -1794,11 +1985,15 @@ public sealed class AppStore {
                 != RefreshCommitStatus.Committed)
                 return false;
             var rules = rollbackContent.Rules ?? [];
+            var cachedRules = ToImmutableRules(rules);
             CommitStagedCrsPayloadWriteLocked(ex.Id, ex.PayloadFile, rules, newFile => {
                 (ex.PayloadFile, ex.Count, ex.Error) = (newFile, rules.Count, rollbackContent.Error);
                 ex.UpdatedAt = rollbackContent.UpdatedAt > 0 ? rollbackContent.UpdatedAt : (ex.UpdatedAt > 0 ? ex.UpdatedAt : NowMs);
                 ex.ContentRevision++;
-                PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => Interlocked.Increment(ref _customRuleSetsVersion));
+                PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
+                    Interlocked.Increment(ref _customRuleSetsVersion);
+                    PutCachedRuleSetPayloadLocked(ex, cachedRules);
+                });
             });
             resOut = HydrateCrsEntry(ex, rules, cloneList: true);
             return true;
@@ -1813,6 +2008,7 @@ public sealed class AppStore {
         PersistAndPublishWriteLocked(idx, onPublishedUnderGate: _ => {
             Interlocked.Increment(ref _customRuleSetsVersion);
             Interlocked.Increment(ref _secretMaterialVersion);
+            EvictCachedRuleSetPayloadLocked(id);
         });
         TryPostCommit(() => DeletePayloadWriteLocked(RemoteRulesDirectory, e.PayloadFile));
         return true;
@@ -2096,6 +2292,7 @@ public sealed class AppStore {
                 Interlocked.Increment(ref _secretMaterialVersion);
                 Interlocked.Increment(ref _storeEpoch);
                 _cachedProfile = null;
+                ClearCachedRuleSetPayloadsLocked();
             });
         } catch {
             var jOk = TransactionJournal.TryGetProtectedPayloadFiles(RootDirectory, out var jp);

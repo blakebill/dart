@@ -712,7 +712,7 @@ public static class ClashYamlParser {
         return new() {
             Name = JStr(m, "name"), Type = NonEmptyOr(JStr(m, "type"), "select"),
             Members = JStrList(m, "proxies") ?? [], Providers = JStrList(m, "use"), Default = N("default"), Url = N("url"),
-            Interval = PolicyGroupNormalizer.ParseDurationSeconds(JStr(m, "interval")), Timeout = JInt(m, "timeout"),
+            Interval = AppConstants.ParseDurationSeconds(JStr(m, "interval")), Timeout = JInt(m, "timeout"),
             Tolerance = JInt(m, "tolerance"), Lazy = JBool(m, "lazy"), DisableUdp = JBool(m, "disable-udp"),
             IncludeAll = JBool(m, "include-all"), IncludeAllProxies = JBool(m, "include-all-proxies"),
             IncludeAllProviders = JBool(m, "include-all-providers"), Hidden = JBool(m, "hidden"), Filter = N("filter"),

@@ -426,11 +426,11 @@ public sealed class AppStore {
         }
         PruneMap(s.RuleOverrides ??= new(SC.Ordinal), static (_, v) => v is not ("source" or "proxy" or "direct" or "reject"));
         PruneMap(s.RuleGroupSelections ??= new(SC.Ordinal), static (k, v) => BadKey(k) || BadKey(v?.Trim()));
-        FixList(s.SmartRegions, NormalizeSmartRegions(s.SmartRegions), v => s.SmartRegions = v);
-        FixList(s.TunBypassCidrs, NormalizeTunBypassCidrs(s.TunBypassCidrs), v => s.TunBypassCidrs = v);
-        FixList(s.TunBypassProcesses, NormalizeTunBypassProcesses(s.TunBypassProcesses), v => s.TunBypassProcesses = v);
-        FixList(s.TunBypassDomains, NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
-        FixList(s.SystemProxyBypass, NormalizeSystemProxyBypass(s.SystemProxyBypass), v => s.SystemProxyBypass = v);
+        FixList(s.SmartRegions, NodeRegionDetector.NormalizeSmartRegions(s.SmartRegions), v => s.SmartRegions = v);
+        FixList(s.TunBypassCidrs, ModelNormalizers.NormalizeTunBypassCidrs(s.TunBypassCidrs), v => s.TunBypassCidrs = v);
+        FixList(s.TunBypassProcesses, ModelNormalizers.NormalizeTunBypassProcesses(s.TunBypassProcesses), v => s.TunBypassProcesses = v);
+        FixList(s.TunBypassDomains, ModelNormalizers.NormalizeTunBypassDomains(s.TunBypassDomains), v => s.TunBypassDomains = v);
+        FixList(s.SystemProxyBypass, ModelNormalizers.NormalizeSystemProxyBypass(s.SystemProxyBypass), v => s.SystemProxyBypass = v);
         string? normMain = null;
         if (!string.IsNullOrWhiteSpace(s.MainConfigYaml)) {
             var trimmed = SubscriptionService.NormalizeEditorLineEndings(s.MainConfigYaml).Trim();
@@ -445,25 +445,6 @@ public sealed class AppStore {
         s.GlobalProfileMergeYaml = Norm(s.GlobalProfileMergeYaml, normGlobalMerge);
         return ch;
     }
-
-    public static bool TryNormalizeTunBypassCidr(string? raw, out string canonical) =>
-        ModelNormalizers.TryNormalizeTunBypassCidr(raw, out canonical);
-    public static List<string> NormalizeTunBypassCidrs(IEnumerable<string>? raw) =>
-        ModelNormalizers.NormalizeTunBypassCidrs(raw);
-    public static List<string> NormalizeTunBypassProcesses(IEnumerable<string>? raw) =>
-        ModelNormalizers.NormalizeTunBypassProcesses(raw);
-    public static List<string> NormalizeTunBypassDomains(IEnumerable<string>? raw) =>
-        ModelNormalizers.NormalizeTunBypassDomains(raw);
-    public static bool TryNormalizeSystemProxyBypassEntry(string? raw, out string canonical) =>
-        ModelNormalizers.TryNormalizeSystemProxyBypassEntry(raw, out canonical);
-    public static List<string> NormalizeSystemProxyBypass(IEnumerable<string>? raw) =>
-        ModelNormalizers.NormalizeSystemProxyBypass(raw);
-    public static string BuildEffectiveSystemProxyBypass(bool useDefault, IEnumerable<string>? customEntries) =>
-        ModelNormalizers.BuildEffectiveSystemProxyBypass(useDefault, customEntries);
-    public static string BuildEffectiveSystemProxyBypass(AppSettings? settings) =>
-        ModelNormalizers.BuildEffectiveSystemProxyBypass(settings);
-    public static List<string> NormalizeSmartRegions(IEnumerable<string>? regions) =>
-        NodeRegionDetector.NormalizeSmartRegions(regions);
 
     public static void ValidateSettingsCandidate(AppSettings s) {
         Arg(s.MixedPort is < 1 or > 65535, "Mixed proxy port must be between 1 and 65535.");

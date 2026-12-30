@@ -1,6 +1,7 @@
 using Dart.App.Helpers;
 using Dart.Core.Localization;
 using Dart.Core.Models;
+using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -435,9 +436,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
                 CleanStrategyName(_out, en ? "en" : "zh"), conn.ClosedAtUnixMs == 0 && !string.IsNullOrEmpty(conn.Id));
             foreach (var (item, lbl, vis) in _entries) { item.Text = lbl(en); SetVis(item, vis()); }
             (_ruleSub.Text, var kind) = (en ? "Add Local Routing Rule" : "添加本地分流规则", "");
-            if (ConnectionAnalytics.IsDomainHost(conn.Metadata.Host, out var dom))
+            if (LocalRulesEngine.IsDomainHost(conn.Metadata.Host, out var dom))
                 (_mType, _mVal, kind) = ("domain_suffix", dom, en ? "Domain" : "域名后缀");
-            else if (ConnectionAnalytics.TryNormalizeIp(conn.Metadata.DestinationIp, out var ip) && ip != null)
+            else if (LocalRulesEngine.TryNormalizeIp(conn.Metadata.DestinationIp, out var ip) && ip != null)
                 (_mType, _mVal, kind) = ("ip_cidr", ip.ToString(), en ? "IP-CIDR" : "目标 IP");
             else _mType = _mVal = "";
             string[] tLbl = en ? ["Proxy", "Direct", "Reject"] : ["代理", "直连", "拒绝"];

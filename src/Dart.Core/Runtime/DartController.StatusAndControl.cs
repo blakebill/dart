@@ -468,7 +468,7 @@ public sealed partial class DartController {
     public Task<bool> SetSystemProxyBypassAsync(bool useDefault, IEnumerable<string>? customEntries, CancellationToken ct = default) =>
         RunLifecycleAsync(async opCt => {
             var prev = Cfg;
-            var normalized = AppStore.NormalizeSystemProxyBypass(customEntries);
+            var normalized = ModelNormalizers.NormalizeSystemProxyBypass(customEntries);
             var s = SetCfg(x => {
                 x.UseDefaultSystemProxyBypass = useDefault;
                 x.SystemProxyBypass = normalized;

@@ -81,14 +81,14 @@ public static partial class AppDialogs {
         BindDeferredClick(dlg, true, async _ => {
             List<string> cidrs = [];
             foreach (var raw in SplitTrimmed(cidrBox.Text, entrySeps)) {
-                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm))
+                if (!ModelNormalizers.TryNormalizeTunBypassCidr(raw, out var norm))
                     throw new ArgumentException(T($"Invalid IP or CIDR: '{raw}' (prefix must be >= /2).",
                         $"无效的 IP 或 CIDR 网段：「{raw}」（前缀掩码须 >= /2）。"));
                 cidrs.Add(norm);
             }
-            await CommitAsync(AppStore.NormalizeTunBypassCidrs(cidrs),
-                AppStore.NormalizeTunBypassProcesses(SplitTrimmed(procBox.Text, entrySeps)),
-                AppStore.NormalizeTunBypassDomains(SplitTrimmed(domBox.Text, entrySeps)));
+            await CommitAsync(ModelNormalizers.NormalizeTunBypassCidrs(cidrs),
+                ModelNormalizers.NormalizeTunBypassProcesses(SplitTrimmed(procBox.Text, entrySeps)),
+                ModelNormalizers.NormalizeTunBypassDomains(SplitTrimmed(domBox.Text, entrySeps)));
         }, errBar: errBar);
         BindDeferredClick(dlg, false, _ => CommitAsync([], [], []), errBar: errBar);
         await ShowDialogSerializedAsync(dlg); return saved;

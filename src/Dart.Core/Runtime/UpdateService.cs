@@ -171,9 +171,9 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
             var targetBin = Combine(coreManager.FletchDirectory, FletchBinaryName);
             var backedUp = false;
             if (File.Exists(targetBin) && Fu.IsValidPeExecutable(targetBin, 512 * 1024)) {
-                CopyFileAtomic(targetBin, coreManager.FletchPreviousBinaryPath);
+                Fu.CopyFileAtomic(targetBin, coreManager.FletchPreviousBinaryPath);
                 if (File.Exists(coreManager.FletchVersionMarkerPath))
-                    Try(() => CopyFileAtomic(coreManager.FletchVersionMarkerPath, coreManager.FletchPreviousVersionMarkerPath));
+                    Try(() => Fu.CopyFileAtomic(coreManager.FletchVersionMarkerPath, coreManager.FletchPreviousVersionMarkerPath));
                 else Fu.TryDelete(coreManager.FletchPreviousVersionMarkerPath);
                 backedUp = true;
             }
@@ -197,7 +197,7 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         var cur = coreManager.FletchGeoDataPath;
         if (!File.Exists(cur) || !Fu.IsValidFletchGeoFile(cur)) return false;
         Directory.CreateDirectory(coreManager.CoreDataDirectory);
-        CopyFileAtomic(cur, coreManager.FletchPreviousGeoDataPath);
+        Fu.CopyFileAtomic(cur, coreManager.FletchPreviousGeoDataPath);
         return true;
     }
     public async Task UpdateGeoDataAsync(
@@ -512,7 +512,6 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
         return (ver, wasRunning && coreManager.IsRunning);
     }
 
-    private static void CopyFileAtomic(string sourcePath, string targetPath) => Fu.CopyFileAtomic(sourcePath, targetPath);
     public void CommitFletchGeoDataTimestamp() {
         var ts = NowMs();
         store.SetGeoTimestamps(updatedAt: ts, attemptedAt: ts);

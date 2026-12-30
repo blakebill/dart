@@ -497,7 +497,7 @@ public static partial class AppDialogs {
         BindDeferredClick(dlg, true, async _ => {
             List<string> entries = [];
             foreach (var raw in SplitTrimmed(customBox.Text, entrySeps)) {
-                if (!AppStore.TryNormalizeSystemProxyBypassEntry(raw, out var norm)) {
+                if (!ModelNormalizers.TryNormalizeSystemProxyBypassEntry(raw, out var norm)) {
                     throw new ArgumentException(T(
                         $"Invalid bypass entry: '{raw}'. Entries cannot contain spaces or control characters.",
                         $"无效的绕过条目：「{raw}」（不能包含空白或控制字符）。"));

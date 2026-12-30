@@ -284,7 +284,7 @@ public static partial class TunAdapterService {
             var rows = new ReadOnlySpan<W32.MIB_IPFORWARD_ROW2>((void*)(tbl + 8), (int)*(uint*)tbl);
             Span<byte> addrBuf = stackalloc byte[16];
             foreach (var raw in cidrs) {
-                if (!AppStore.TryNormalizeTunBypassCidr(raw, out var norm)) continue;
+                if (!ModelNormalizers.TryNormalizeTunBypassCidr(raw, out var norm)) continue;
                 var sl = norm.IndexOf('/');
                 if (!IPAddress.TryParse(norm.AsSpan(0, sl), out var ip)
                     || !int.TryParse(norm.AsSpan(sl + 1), out var pre)

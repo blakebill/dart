@@ -441,7 +441,7 @@ public sealed partial class NodesView : ShellPageBase {
             } finally { _suppressRegionEvent = false; }
         }
         SetVis(_regionBarCard, regions.Count > 1); (_lastStatus, _lastLang) = (st, lang);
-        var smartRegions = AppStore.NormalizeSmartRegions(settings.SmartRegions);
+        var smartRegions = NodeRegionDetector.NormalizeSmartRegions(settings.SmartRegions);
         var smartKey = smartRegions.Count == 0 ? _cachedEntriesKey : $"{_cachedEntriesKey}|{string.Join(',', smartRegions)}";
         if (smartKey != _cachedSmartMembersKey) {
             _cachedSmartMembersKey = smartKey;

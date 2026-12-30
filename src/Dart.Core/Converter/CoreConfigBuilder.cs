@@ -846,7 +846,7 @@ public static partial class CoreConfigBuilder {
     }
 
     private static void WriteProxyEntry(YamlWriter proxiesW, ProxyNode n, string effectiveName, string? outIpVer) {
-        static int? Dur(string? s) => PolicyGroupNormalizer.ParseDurationSeconds(s);
+        static int? Dur(string? s) => AppConstants.ParseDurationSeconds(s);
         var t = NormalizeProxyType(n);
         var p = proxiesW.SeqObj("name", effectiveName);
         if (n.RawProxy is { Count: > 0 }) {

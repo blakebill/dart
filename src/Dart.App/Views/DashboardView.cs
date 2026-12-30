@@ -15,8 +15,6 @@ using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Shapes;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.Storage;
 using Windows.UI;
 using static System.Math;
 using static Dart.App.Helpers.UiKit;
@@ -457,28 +455,13 @@ public sealed partial class DashboardView : ShellPageBase {
         } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); }
     }
 
-    private void OnSetupDragOver(object sender, DragEventArgs e) {
-        var ok = e.DataView.Contains(StandardDataFormats.StorageItems)
-            || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
-        e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
-        if (!ok) return;
-        e.DragUIOverride.Caption = T("setup.dropCaption");
-        e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
-    }
+    private void OnSetupDragOver(object sender, DragEventArgs e) => HandleImportDragOver(e, T("setup.dropCaption"));
 
     private async void OnSetupDrop(object sender, DragEventArgs e) {
         if (_isSetupDropping || _isSetupImporting) return;
-        (_isSetupDropping, var def) = (true, e.GetDeferral());
-        (List<string>? paths, string? text, var badStorage) = (null, null, false);
+        _isSetupDropping = true;
         try {
-            if (e.DataView.Contains(StandardDataFormats.StorageItems)) {
-                paths = [.. (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
-                    .Where(static f => f.Path.Length > 0).Select(static f => f.Path)];
-                badStorage = paths.Count == 0;
-            } else if (e.DataView.Contains(StandardDataFormats.WebLink)) text = (await e.DataView.GetWebLinkAsync())?.ToString();
-            else if (e.DataView.Contains(StandardDataFormats.Text)) text = (await e.DataView.GetTextAsync())?.Trim();
-        } catch (Exception ex) { Ctrl.RaiseToast(ex.Message, true); } finally { def.Complete(); }
-        try {
+            var (paths, text, badStorage) = await ExtractDropPayloadAsync(e, msg => Ctrl.RaiseToast(msg, true));
             if (badStorage) Ctrl.RaiseToast(T("setup.unsupportedDrop"), true);
             else if (paths is { Count: > 0 }) foreach (var p in paths) await ImportSetupLocalFileAsync(p);
             else if (!string.IsNullOrEmpty(text)) await ImportSetupSubscriptionAsync(text);

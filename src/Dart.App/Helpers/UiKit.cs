@@ -20,6 +20,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation.Collections;
+using Windows.Storage;
 using Windows.System;
 using Windows.UI;
 using Windows.UI.ViewManagement;
@@ -857,6 +858,28 @@ public static class UiKit {
     public static async Task<string?> ReadClipboardTextAsync() {
         try { var pkg = Clipboard.GetContent(); if (pkg?.Contains(StandardDataFormats.Text) == true) return await pkg.GetTextAsync(); } catch { }
         return null;
+    }
+    public static void HandleImportDragOver(DragEventArgs e, string caption) {
+        var ok = e.DataView.Contains(StandardDataFormats.StorageItems)
+            || e.DataView.Contains(StandardDataFormats.Text) || e.DataView.Contains(StandardDataFormats.WebLink);
+        e.AcceptedOperation = ok ? DataPackageOperation.Copy : DataPackageOperation.None;
+        if (!ok) return;
+        e.DragUIOverride.Caption = caption;
+        e.DragUIOverride.IsCaptionVisible = e.DragUIOverride.IsGlyphVisible = true;
+    }
+    public static async Task<(List<string>? Paths, string? Text, bool BadStorage)> ExtractDropPayloadAsync(
+        DragEventArgs e, Action<string>? onError = null) {
+        var def = e.GetDeferral();
+        (List<string>? paths, string? text, var badStorage) = (null, null, false);
+        try {
+            if (e.DataView.Contains(StandardDataFormats.StorageItems)) {
+                paths = [.. (await e.DataView.GetStorageItemsAsync()).OfType<StorageFile>()
+                    .Where(static f => f.Path.Length > 0).Select(static f => f.Path)];
+                badStorage = paths.Count == 0;
+            } else if (e.DataView.Contains(StandardDataFormats.WebLink)) text = (await e.DataView.GetWebLinkAsync())?.ToString();
+            else if (e.DataView.Contains(StandardDataFormats.Text)) text = (await e.DataView.GetTextAsync())?.Trim();
+        } catch (Exception ex) { onError?.Invoke(ex.Message); } finally { def.Complete(); }
+        return (paths, text, badStorage);
     }
     public static void TryOpenShellTarget(string? pathOrUrl) {
         if (!FileUtils.TryNormalizeSafeOpenTarget(pathOrUrl, out var safe)) return;

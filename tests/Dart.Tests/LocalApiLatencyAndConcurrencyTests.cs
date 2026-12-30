@@ -25,7 +25,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         try { Directory.Delete(_tempDir, recursive: true); } catch { }
     }
 
-    private DartController CreateController(string name, HttpMessageHandler handler, bool running = true, bool includeHaloNode = false)
+    private DartController CreateController(string name, HttpMessageHandler handler, bool running = true, bool includeHaloNode = false, bool includeProvider = false)
     {
         var dir = Path.Combine(_tempDir, name);
         var noBin = Path.Combine(dir, "no-bin");
@@ -42,13 +42,22 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         ];
         if (includeHaloNode)
             nodes.Add(new ProxyNode { Name = "HALO-01", Type = "halo", Server = "127.0.0.1", Port = 8443, Password = "pw" });
-        ctrl.Store.SaveSubscription(new HydratedSubscription
+        var sub = new HydratedSubscription
         {
             Id = "sub-1",
             Name = "TestProfile",
             Format = "clash",
             Nodes = nodes
-        }, makeActiveIfNone: true);
+        };
+        if (includeProvider)
+        {
+            sub.ClashProxyProviders["prov-a"] = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+            {
+                ["type"] = JsonElement.Parse("\"http\""),
+                ["url"] = JsonElement.Parse("\"https://example.com/provider.yaml\"")
+            };
+        }
+        ctrl.Store.SaveSubscription(sub, makeActiveIfNone: true);
         return ctrl;
     }
 
@@ -89,6 +98,7 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
                 "/halo/health" => """{"status":"ok","activeQuicStreams":3,"activeH2Streams":1,"activeUdpSessions":2,"udpQueueDrops":0}""",
                 "/halo/stats" => """{"protocol":"halo-v1","streams":{"rawSpliceSwitches":7}}""",
                 "/halo/performance" => """{"quicZeroRttAccepted":5}""",
+                "/providers/proxies" => """{"providers":{"prov-a":{"proxies":[{"name":"PROV-SG-01","type":"Trojan"}]}}}""",
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/delay", StringComparison.Ordinal) =>
                     """{"delay":42}""",
                 _ when path.StartsWith("/proxies/", StringComparison.Ordinal) && path.EndsWith("/smart", StringComparison.Ordinal) =>
@@ -1047,5 +1057,115 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         // Sequential execution of 5 x 500ms endpoints takes ~2500ms; parallel execution should complete in ~500ms.
         Assert.True(sw.ElapsedMilliseconds < 1500,
             $"Expected parallel execution (~{simulatedDelayMs}ms, <1500ms vs ~2500ms sequential), got {sw.ElapsedMilliseconds}ms");
+    }
+
+    [Fact]
+    public async Task DashboardLiveRefresh_OverlapsDisplayNodesWithTelemetryRequests()
+    {
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        using var barrier = new ConcurrencyBarrierHandler(
+        [
+            "GET /fletch/connections/summary",
+            $"GET {smartPath}",
+            "GET /halo/health",
+            "GET /halo/performance",
+            "GET /providers/proxies"
+        ]);
+        using var ctrl = CreateController("dash-overlap-barrier", barrier, running: true, includeHaloNode: true, includeProvider: true);
+
+        static async Task<T?> SafeGet<T>(Func<Task<T>> fn) where T : class?
+        {
+            try { return await fn(); } catch { return null; }
+        }
+
+        var hasHalo = ctrl.GetCachedDisplayNodes().Any(static n => string.Equals(n.Type, "halo", StringComparison.OrdinalIgnoreCase));
+        Assert.True(hasHalo);
+
+        var connTask = SafeGet(() => ctrl.Connections.GetSummaryAsync());
+        var smartTask = SafeGet(() => ctrl.GetSmartInspectAsync(16));
+        var healthTask = SafeGet(() => ctrl.GetHaloHealthAsync());
+        var perfTask = SafeGet(() => ctrl.GetHaloPerformanceAsync());
+        var nodesTask = ctrl.GetAllDisplayNodesAsync();
+        await Task.WhenAll(connTask, smartTask, healthTask, perfTask, nodesTask);
+
+        var connSnap = await connTask;
+        var smartSnap = await smartTask;
+        var healthSnap = await healthTask;
+        var perfSnap = await perfTask;
+        var allNodes = await nodesTask;
+
+        Assert.True(barrier.BarrierMet);
+        Assert.NotNull(connSnap);
+        Assert.Equal(2, connSnap!.TotalConnections);
+        Assert.NotNull(smartSnap);
+        Assert.NotNull(healthSnap);
+        Assert.NotNull(perfSnap);
+        Assert.Contains(allNodes, n => n.Name == "PROV-SG-01");
+    }
+
+    [Fact]
+    public async Task DashboardLiveRefresh_Simulated150MsPerEndpoint_OverlapsNodesWithTelemetry()
+    {
+        const int simulatedDelayMs = 150;
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        HashSet<string> delayedPaths = new(StringComparer.Ordinal)
+        {
+            "/fletch/connections/summary",
+            smartPath,
+            "/halo/health",
+            "/halo/performance",
+            "/providers/proxies"
+        };
+
+        using var handler = new RecordingClashHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (delayedPaths.Contains(path))
+                await Task.Delay(simulatedDelayMs, ct);
+            return RecordingClashHandler.DefaultResponse(req.Method, path);
+        });
+        using var ctrl = CreateController("dash-overlap-bench", handler, running: true, includeHaloNode: true, includeProvider: true);
+
+        static async Task<T?> SafeGet<T>(Func<Task<T>> fn) where T : class?
+        {
+            try { return await fn(); } catch { return null; }
+        }
+
+        // Baseline: sequential (telemetry WhenAll followed by GetAllDisplayNodesAsync)
+        var seqSw = Stopwatch.StartNew();
+        var seqConn = SafeGet(() => ctrl.Connections.GetSummaryAsync());
+        var seqSmart = SafeGet(() => ctrl.GetSmartInspectAsync(16));
+        var seqHealth = SafeGet(() => ctrl.GetHaloHealthAsync());
+        var seqPerf = SafeGet(() => ctrl.GetHaloPerformanceAsync());
+        await Task.WhenAll(seqConn, seqSmart, seqHealth, seqPerf);
+        var seqNodes = await ctrl.GetAllDisplayNodesAsync();
+        seqSw.Stop();
+
+        // Clear cached telemetry/node state between runs so both phases hit the simulated API
+        ctrl.ClearLiveViewCaches();
+
+        // Post-fix: overlapped (all five tasks in a single Task.WhenAll)
+        var concSw = Stopwatch.StartNew();
+        var concConn = SafeGet(() => ctrl.Connections.GetSummaryAsync());
+        var concSmart = SafeGet(() => ctrl.GetSmartInspectAsync(16));
+        var concHealth = SafeGet(() => ctrl.GetHaloHealthAsync());
+        var concPerf = SafeGet(() => ctrl.GetHaloPerformanceAsync());
+        var concNodesTask = ctrl.GetAllDisplayNodesAsync();
+        await Task.WhenAll(concConn, concSmart, concHealth, concPerf, concNodesTask);
+        var concNodes = await concNodesTask;
+        concSw.Stop();
+
+        Assert.Equal(seqNodes.Count, concNodes.Count);
+        Assert.Contains(concNodes, n => n.Name == "PROV-SG-01");
+        Assert.NotNull(await concConn);
+        Assert.NotNull(await concSmart);
+        Assert.NotNull(await concHealth);
+        Assert.NotNull(await concPerf);
+
+        // Sequential takes ~300ms (2 phases x 150ms); overlapped should complete near single-request latency (~150ms).
+        Assert.True(seqSw.ElapsedMilliseconds >= simulatedDelayMs * 2 - 30,
+            $"Expected sequential baseline >= {simulatedDelayMs * 2 - 30}ms, got {seqSw.ElapsedMilliseconds}ms");
+        Assert.True(concSw.ElapsedMilliseconds < seqSw.ElapsedMilliseconds - 60,
+            $"Expected overlapped execution (~{simulatedDelayMs}ms) to beat sequential ({seqSw.ElapsedMilliseconds}ms) by >60ms, got {concSw.ElapsedMilliseconds}ms");
     }
 }

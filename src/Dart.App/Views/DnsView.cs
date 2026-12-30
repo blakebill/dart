@@ -103,6 +103,7 @@ public sealed partial class DnsView : LivePollingPageBase {
         _clearCacheCmd.IsEnabled = Ctrl.Core.IsRunning;
     }
     private void ApplyFilterOrRefresh() {
+        SearchDebouncer?.Cancel();
         if (!Initialized || !IsPageActive) return;
         ApplyStaticLabels(Lang);
         if (_lastSnap != null && Ctrl.Core.IsRunning) ApplySnapshotToUi(_lastSnap, IsEn);

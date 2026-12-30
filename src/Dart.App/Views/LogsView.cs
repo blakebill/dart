@@ -34,6 +34,7 @@ public sealed partial class LogsView : ShellPageBase {
     private ComboBox _coreLogLevelCombo = null!;
     private Action<bool, string?> _syncCoreLogLevel = null!;
     private AutoSuggestBox _logSearch = null!;
+    private SearchInputDebouncer? _searchDebouncer;
     private ToggleButton _autoScrollBtn = null!;
     private TextBlock _wrapLbl = null!, _copyLbl = null!;
     private TextBlock[] _actionLabels = [];
@@ -74,6 +75,7 @@ public sealed partial class LogsView : ShellPageBase {
         DispatcherQueue.TryEnqueue(DQP.Normal, () => { if (IsPageActive && Initialized && gen == _navGeneration) Refresh(); });
     }
     protected override void OnPageLeft() {
+        _searchDebouncer?.Cancel();
         _navGeneration++; ResetTransientRenderState();
         _lastFilterKey = _lastFilterStyleKey = _lastIncFilterKey = "";
         (_lastFilteredRawSeq, _lastFilteredFirstSeq, _filteredEntries) = (-1, -1, []);
@@ -83,6 +85,7 @@ public sealed partial class LogsView : ShellPageBase {
         // Preserve off-page pooled rows (1..80) for warm cache re-entry and UiSelfTestRunner assertion
         ReleaseAllLogRows(MaxInactivePoolSize);
     }
+    protected override void OnPageUnloaded() => _searchDebouncer?.Cancel();
     private void ResetTransientRenderState() {
         (_visibleLimit, _hiddenEarlierCount) = (InitialWindowSize, 0);
         _pendingAutoScroll = _hasCompletedInitialScroll = _isExpandingEarlier = false;
@@ -104,11 +107,13 @@ public sealed partial class LogsView : ShellPageBase {
     }
     protected override void BuildView() {
         (_lvlSelectorBar, _, var syncLvlBar) = CreateSelectorBar(LevelSpecs, _levelFilter,
-            (k, _) => { _levelFilter = k; Refresh(); }, itemPadding: new(9, 4, 9, 4));
+            (k, _) => { _searchDebouncer?.Cancel(); _levelFilter = k; Refresh(); }, itemPadding: new(9, 4, 9, 4));
         Id(_lvlSelectorBar, "LogsLevelBar");
         _logSearch = Id(CreateSearchBox("搜索关键词..."), "LogsSearchBox");
         (_logSearch.MinWidth, _logSearch.MaxWidth, _logSearch.HorizontalAlignment) = (96, 360, HAlign.Stretch);
-        _logSearch.TextChanged += (_, _) => Refresh(); _logSearch.QuerySubmitted += (_, _) => Refresh();
+        _searchDebouncer = new(DispatcherQueue, () => { if (Initialized && IsPageActive) Refresh(); });
+        _logSearch.TextChanged += (s, a) => _searchDebouncer.HandleTextChanged(s, a);
+        _logSearch.QuerySubmitted += (_, _) => _searchDebouncer.FlushNow();
         var wrapBtn = MakeCompactIconLabelButton<ToggleButton>("\uE751", "W", out _wrapLbl); wrapBtn.IsChecked = true;
         wrapBtn.Click += (_, _) => { _wrapLines = wrapBtn.IsChecked == true; ApplyWrapMode(); };
         (_autoScrollBtn = MakeCompactIconLabelButton<ToggleButton>("\uE74B", "A", out var autoLbl)).IsChecked = true;
@@ -121,7 +126,7 @@ public sealed partial class LogsView : ShellPageBase {
         var openFolderBtn = Id(MakeCompactIconLabelButton<Button>("\uE838", "O", out var folderLbl), "LogsOpenFolderButton");
         openFolderBtn.Click += (_, _) => OpenLogsFolder();
         var clearBtn = Id(MakeCompactIconLabelButton<Button>("\uE74D", "L", out var clearLbl), "LogsClearButton");
-        clearBtn.Click += (_, _) => { Ctrl.Core.ClearLogs(); Refresh(); };
+        clearBtn.Click += (_, _) => { _searchDebouncer?.Cancel(); Ctrl.Core.ClearLogs(); Refresh(); };
         (_actionLabels, _actionBtns) = (
             [_wrapLbl, autoLbl, _copyLbl, exportLbl, folderLbl, clearLbl],
             [wrapBtn, _autoScrollBtn, copyBtn, exportBtn, openFolderBtn, clearBtn]);

@@ -3462,4 +3462,165 @@ public sealed class UiLogicAndRegressionTests
             Assert.True(source.Contains("finally { _is", StringComparison.Ordinal), $"{name} must reset its re-entrancy guard in finally.");
         }
     }
+
+    [Fact]
+    public void SearchDebounceGate_CoalescesRapidKeystrokes_FlushesImmediately_AndCancelsCleanly()
+    {
+        var callbackCount = 0;
+        var starts = 0;
+        var stops = 0;
+        var gate = new SearchDebounceGate(() => callbackCount++, () => starts++, () => stops++);
+
+        Assert.Equal(150, SearchDebounceGate.DefaultDelayMs);
+        Assert.False(gate.IsPending);
+
+        // 1. 10 rapid keystrokes coalesce into 1 callback when timer elapses
+        for (var i = 0; i < 10; i++)
+            gate.Schedule();
+
+        Assert.True(gate.IsPending);
+        Assert.Equal(10, starts);
+        Assert.Equal(10, stops);
+        Assert.Equal(0, callbackCount);
+
+        gate.OnTimerTick();
+        Assert.False(gate.IsPending);
+        Assert.Equal(1, callbackCount);
+
+        // Extra stale tick does nothing
+        gate.OnTimerTick();
+        Assert.Equal(1, callbackCount);
+
+        // 2. FlushNow cancels pending timer and executes immediately; subsequent stale tick is ignored
+        gate.Schedule();
+        Assert.True(gate.IsPending);
+        gate.FlushNow();
+        Assert.False(gate.IsPending);
+        Assert.Equal(2, callbackCount);
+        gate.OnTimerTick();
+        Assert.Equal(2, callbackCount);
+
+        // 3. Cancel prevents pending callback from firing on tick, and gate remains reusable
+        gate.Schedule();
+        Assert.True(gate.IsPending);
+        gate.Cancel();
+        Assert.False(gate.IsPending);
+        gate.OnTimerTick();
+        Assert.Equal(2, callbackCount);
+
+        gate.Schedule();
+        gate.OnTimerTick();
+        Assert.Equal(3, callbackCount);
+    }
+
+    [Fact]
+    public async Task BackgroundWorkSlot_SupersedesInFlightWork_AndRejectsStaleResults()
+    {
+        var slot = new BackgroundWorkSlot();
+        var (seq1, cts1) = slot.Begin("query-1");
+        Assert.True(slot.IsActive);
+        Assert.True(slot.IsRunning("query-1"));
+        Assert.False(cts1.IsCancellationRequested);
+
+        var (seq2, cts2) = slot.Begin("query-2");
+        Assert.True(seq2 > seq1);
+        Assert.True(cts1.IsCancellationRequested);
+        Assert.False(cts2.IsCancellationRequested);
+        Assert.True(slot.IsRunning("query-2"));
+        Assert.False(slot.IsRunning("query-1"));
+
+        var committed = new List<string>();
+        var staleTask = Task.Run(() => "result-1");
+        var freshTask = Task.Run(() => "result-2");
+
+        var staleResult = await staleTask;
+        if (!cts1.IsCancellationRequested && seq1 == slot.Seq)
+            committed.Add(staleResult);
+        Assert.False(slot.Complete(cts1));
+
+        var freshResult = await freshTask;
+        if (!cts2.IsCancellationRequested && seq2 == slot.Seq)
+            committed.Add(freshResult);
+        Assert.True(slot.Complete(cts2));
+
+        Assert.Single(committed);
+        Assert.Equal("result-2", committed[0]);
+        Assert.False(slot.IsActive);
+
+        // Canceling an active slot prevents commit even before Complete
+        var (seq3, cts3) = slot.Begin("query-3");
+        slot.Cancel();
+        Assert.True(cts3.IsCancellationRequested);
+        Assert.NotEqual(seq3, slot.Seq);
+        Assert.False(slot.Complete(cts3));
+    }
+
+    [Fact]
+    public void LiveRuleFilter_MatchesQuery_Threshold_AndHonorsCancellation()
+    {
+        var rules = new List<RuleDisplayItem>
+        {
+            new(1, "domain-suffix", "api.example.com", "Proxy"),
+            new(2, "ip-cidr", "10.0.0.0/8", "DIRECT"),
+            new(3, "process-name", "ads.exe", "REJECT"),
+            new(4, "geosite", "cn", "DIRECT")
+        };
+
+        Assert.True(LiveRuleFilter.MatchesQuery(rules[0], "EXAMPLE"));
+        Assert.True(LiveRuleFilter.MatchesQuery(rules[1], "ip-cidr"));
+        Assert.True(LiveRuleFilter.MatchesQuery(rules[2], "reject"));
+        Assert.False(LiveRuleFilter.MatchesQuery(rules[3], "nonexistent"));
+
+        Assert.Equal(500, LiveRuleFilter.AsyncOffloadThreshold);
+        Assert.False(LiveRuleFilter.ShouldOffloadFullScan(500, isPrefixNarrowing: false));
+        Assert.True(LiveRuleFilter.ShouldOffloadFullScan(501, isPrefixNarrowing: false));
+        Assert.False(LiveRuleFilter.ShouldOffloadFullScan(50_000, isPrefixNarrowing: true));
+
+        var directMatches = LiveRuleFilter.FilterRules(rules, catId: 1, query: "cn");
+        Assert.Single(directMatches);
+        Assert.Equal(4, directMatches[0].Index);
+
+        var allMatches = LiveRuleFilter.FilterRules(rules, catId: 255, query: "x");
+        Assert.Equal([1, 3], allMatches.Select(static r => r.Index).ToArray());
+
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+        Assert.Throws<OperationCanceledException>(() =>
+            LiveRuleFilter.FilterRules(rules, catId: 255, query: "a", canceledCts.Token));
+    }
+
+    [Fact]
+    public void SearchViews_UseSharedDebouncer_AndAsyncProjection_Regression()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var viewsDir = Path.Combine(dir!.FullName, "src", "Dart.App", "Views");
+        var shellSrc = File.ReadAllText(Path.Combine(viewsDir, "ShellPageBase.cs"));
+        var connsSrc = File.ReadAllText(Path.Combine(viewsDir, "ConnectionsView.cs"));
+        var nodesSrc = File.ReadAllText(Path.Combine(viewsDir, "NodesView.cs"));
+        var rulesSrc = File.ReadAllText(Path.Combine(viewsDir, "RulesView.cs"));
+        var logsSrc = File.ReadAllText(Path.Combine(viewsDir, "LogsView.cs"));
+
+        Assert.Contains("SearchDebouncer.HandleTextChanged(", shellSrc, StringComparison.Ordinal);
+        Assert.Contains("SearchDebouncer.FlushNow()", shellSrc, StringComparison.Ordinal);
+        Assert.Contains("SearchDebouncer?.Cancel()", shellSrc, StringComparison.Ordinal);
+
+        Assert.Contains("ScheduleSnapshotProjection(", connsSrc, StringComparison.Ordinal);
+        Assert.Contains("ProjectAndApplySnapshotAsync(", connsSrc, StringComparison.Ordinal);
+        Assert.Contains("_projectionWork.Cancel()", connsSrc, StringComparison.Ordinal);
+
+        Assert.Contains("_searchDebouncer", nodesSrc, StringComparison.Ordinal);
+        Assert.Contains("CancelSearchDebounce()", nodesSrc, StringComparison.Ordinal);
+
+        Assert.Contains("_searchDebouncer.HandleTextChanged(", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("LiveRuleFilter.ShouldOffloadFullScan(", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("LiveRuleFilter.FilterRules(", rulesSrc, StringComparison.Ordinal);
+        Assert.Contains("_filterWork.Cancel()", rulesSrc, StringComparison.Ordinal);
+
+        Assert.Contains("_searchDebouncer.HandleTextChanged(", logsSrc, StringComparison.Ordinal);
+        Assert.Contains("_searchDebouncer?.Cancel()", logsSrc, StringComparison.Ordinal);
+    }
 }

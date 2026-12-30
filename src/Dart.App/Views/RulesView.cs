@@ -34,7 +34,7 @@ public sealed partial class RulesView : ShellPageBase {
     private int? _cachedSubRuleCount;
     private int _lastValidSubRuleCount;
     private List<RuleDisplayItem>? _cachedPreviewRules;
-    private readonly BackgroundWorkSlot _previewWork = new(), _countWork = new(), _liveWork = new();
+    private readonly BackgroundWorkSlot _previewWork = new(), _countWork = new(), _liveWork = new(), _filterWork = new();
     private readonly BadgeSlot _summaryBadge = Align(new BadgeSlot(), HAlign.Left);
     private readonly AppBarButton _addLocalCmd = MakeAppBarBtn(new SymbolIcon(Symbol.Add), "N", id: "RulesAddLocalButton"),
         _routeTestCmd = MakeAppBarBtn(FluentIcon("\uE816", 15), "I", id: "RulesRouteInspectorButton"),
@@ -44,12 +44,13 @@ public sealed partial class RulesView : ShellPageBase {
     private readonly InfoBar _localInfoBar = MakeInfoBar(open: true);
     private readonly List<LiveRuleRowControl> _activeLiveRows = [];
     private readonly Stack<LiveRuleRowControl> _liveRowPool = new();
-    private readonly List<RuleDisplayItem> _filteredScratch = [];
+    private List<RuleDisplayItem> _filteredScratch = [];
     private readonly HashSet<string> _togglingLocalRuleIds = new(StringComparer.Ordinal);
     private bool _isCompactWidth, _hasAuthoritativeLiveRules;
     private StackPanel? _remotePane, _remoteList, _livePane, _liveListStack;
     private Button? _loadMoreRulesBtn;
     private AutoSuggestBox? _ruleSearch;
+    private SearchInputDebouncer? _searchDebouncer;
     private TextBlock? _loadMoreRulesLbl;
     private Border? _liveEmptyHost;
     private List<RuleDisplayItem> _cachedRules = [];
@@ -77,6 +78,7 @@ public sealed partial class RulesView : ShellPageBase {
     }
     protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) { if (wasInit) PrepareActiveSubTabSync(true); }
     protected override void OnPageLeft() { CancelAllBackgroundHydration(); _visibleLiveLimit = InitialLiveRuleWindow; ReleaseLiveRowsToPool(); }
+    protected override void OnPageUnloaded() => CancelAllBackgroundHydration();
     protected override void OnViewportHeightChanged(double h) { if (_liveEmptyHost != null) _liveEmptyHost.MinHeight = Clamp(h - 180, 96, 360); }
     protected override void OnHostScrolled(ScrollViewer sv) {
         if (_activeSubTab == "live" && _visibleLiveLimit < _filteredRules.Count &&
@@ -98,7 +100,6 @@ public sealed partial class RulesView : ShellPageBase {
         OnWidth(applyHeaderW);
         AddTo(_localPane, _localInfoBar, _localList);
         var (subTabFrame, navSubTab) = CreateSubTabFrame(_localPane, 0); _navigateSubTab = navSubTab;
-        Unloaded += (_, _) => CancelAllBackgroundHydration();
         Content = VStack(8, MakePanel(topHeaderGrid, new(10, 4, 6, 4)), subTabFrame);
     }
     private void PrepareActiveSubTabSync(bool resetLiveWindow) {
@@ -111,6 +112,8 @@ public sealed partial class RulesView : ShellPageBase {
         _activeSubTab = key;
         if (!LiveRuleLoader.ShouldLoadAuthoritativeLiveRules(key)) {
             _liveWork.Cancel();
+            _filterWork.Cancel();
+            _searchDebouncer?.Cancel();
             CancelPreviewHydration();
         }
         if (suppressAnim) _syncTabBar(null, key);
@@ -165,10 +168,14 @@ public sealed partial class RulesView : ShellPageBase {
     private void EnsureLivePaneBuilt() {
         if (_livePane != null) return;
         _ruleSearch = Id(CreateSearchBox("搜索域名、CIDR、规则类型或出站..."), "RulesLiveSearchBox");
-        _ruleSearch.TextChanged += (_, _) => FilterLiveRules(true);
-        _ruleSearch.QuerySubmitted += (_, _) => FilterLiveRules(true);
+        _searchDebouncer = new(DispatcherQueue, () => {
+            if (Initialized && IsPageActive && _activeSubTab == "live") FilterLiveRules(true);
+        });
+        _ruleSearch.TextChanged += (s, a) => _searchDebouncer.HandleTextChanged(s, a);
+        _ruleSearch.QuerySubmitted += (_, _) => _searchDebouncer.FlushNow();
         var (liveTargetBar, _, syncLiveBar) = CreateSelectorBar([("", null), ("proxy", null), ("direct", null), ("reject", null)],
             _liveTargetFilter, (key, _) => {
+                _searchDebouncer?.Cancel();
                 (_liveTargetFilter, _liveTargetCatId) = (key, key switch { "proxy" => 0, "direct" => 1, "reject" => 2, _ => (byte)255 });
                 FilterLiveRules(true);
             });
@@ -202,7 +209,7 @@ public sealed partial class RulesView : ShellPageBase {
         _previewSubCountKey = "";
         _previewWork.Cancel();
     }
-    private void CancelAllBackgroundHydration() { _liveWork.Cancel(); CancelPreviewHydration(); _countWork.Cancel(); }
+    private void CancelAllBackgroundHydration() { _searchDebouncer?.Cancel(); _filterWork.Cancel(); _liveWork.Cancel(); CancelPreviewHydration(); _countWork.Cancel(); }
     private string ComputeLiveRulesDataKey(AppSettings s) =>
         $"{Ctrl.Store.ActiveSubId}|{Ctrl.Store.StoreMutationVersion}|{Ctrl.Core.IsRunning}|{s.UseBuiltinRules}|{s.BlockQuic}|{s.ClashMode}";
     private void SetCachedRules(List<RuleDisplayItem> items) { _cachedRules = items; _cachedRulesVer++; }
@@ -492,29 +499,62 @@ public sealed partial class RulesView : ShellPageBase {
     }
 
     private static RuleDisplayItem ParseRawRuleLine(int idx, string raw) => LiveRuleLoader.ParseRawRuleLine(idx, raw);
-    private static bool MatchesQuery(RuleDisplayItem r, string q) =>
-        r.Payload.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-        r.TypeUpper.Contains(q, StringComparison.OrdinalIgnoreCase) || r.Target.Contains(q, StringComparison.OrdinalIgnoreCase);
+    private static bool MatchesQuery(RuleDisplayItem r, string q) => LiveRuleFilter.MatchesQuery(r, q);
     private void FilterLiveRules(bool resetWindow = false) {
         EnsureLivePaneBuilt();
-        if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
-        var (q, catId) = (_ruleSearch!.Text.Trim(), _liveTargetCatId);
+        _filterWork.Cancel();
+        var (q, catId, rules, rulesVer) = (_ruleSearch!.Text.Trim(), _liveTargetCatId, _cachedRules, _cachedRulesVer);
         bool hasCat = catId != 255, hasQ = q.Length > 0;
-        if (!hasCat && !hasQ) _filteredRules = _cachedRules;
-        else if (_cachedRulesVer == _lastFilterVer && catId == _lastFilterCatId && hasQ &&
-                 _lastFilterQuery.Length > 0 && q.StartsWith(_lastFilterQuery, StringComparison.OrdinalIgnoreCase)) {
+        if (!hasCat && !hasQ) {
+            if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
+            _filteredRules = rules;
+            (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (rulesVer, catId, q);
+            RenderLiveRulesWindow();
+            return;
+        }
+        var isPrefixNarrowing = rulesVer == _lastFilterVer && catId == _lastFilterCatId && hasQ
+            && _lastFilterQuery.Length > 0 && q.StartsWith(_lastFilterQuery, StringComparison.OrdinalIgnoreCase);
+        if (isPrefixNarrowing) {
+            if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
             var w = 0;
             for (var i = 0; i < _filteredScratch.Count; i++)
                 if (MatchesQuery(_filteredScratch[i], q)) _filteredScratch[w++] = _filteredScratch[i];
             if (w < _filteredScratch.Count) _filteredScratch.RemoveRange(w, _filteredScratch.Count - w);
             _filteredRules = _filteredScratch;
-        } else {
-            _filteredScratch.Clear();
-            foreach (var r in _cachedRules) if ((!hasCat || r.CategoryId == catId) && (!hasQ || MatchesQuery(r, q))) _filteredScratch.Add(r);
-            _filteredRules = _filteredScratch;
+            (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (rulesVer, catId, q);
+            RenderLiveRulesWindow();
+            return;
         }
-        (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (_cachedRulesVer, catId, q);
+        if (LiveRuleFilter.ShouldOffloadFullScan(rules.Count, isPrefixNarrowing: false)) {
+            var (filterSeq, cts) = _filterWork.Begin($"{rulesVer}|{catId}|{q}");
+            _ = FilterLiveRulesAsync(filterSeq, cts, rules, rulesVer, catId, q, resetWindow);
+            return;
+        }
+        if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
+        _filteredScratch.Clear();
+        foreach (var r in rules) if ((!hasCat || r.CategoryId == catId) && (!hasQ || MatchesQuery(r, q))) _filteredScratch.Add(r);
+        _filteredRules = _filteredScratch;
+        (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (rulesVer, catId, q);
         RenderLiveRulesWindow();
+    }
+    private async Task FilterLiveRulesAsync(
+        int filterSeq, CancellationTokenSource cts, List<RuleDisplayItem> rules, int rulesVer,
+        byte catId, string q, bool resetWindow) {
+        var ct = cts.Token;
+        try {
+            var results = await Task.Run(() => LiveRuleFilter.FilterRules(rules, catId, q, ct), ct);
+            if (ct.IsCancellationRequested || filterSeq != _filterWork.Seq || !IsPageActive
+                || _activeSubTab != "live" || rulesVer != _cachedRulesVer) return;
+            if (resetWindow) _visibleLiveLimit = InitialLiveRuleWindow;
+            _filteredScratch = results;
+            _filteredRules = results;
+            (_lastFilterVer, _lastFilterCatId, _lastFilterQuery) = (rulesVer, catId, q);
+            RenderLiveRulesWindow();
+        } catch (OperationCanceledException) {
+        } catch {
+        } finally {
+            _filterWork.Complete(cts);
+        }
     }
     private void ExpandLiveRulesWindow() {
         if (_livePane == null || _visibleLiveLimit >= _filteredRules.Count) return;
@@ -556,33 +596,6 @@ public sealed partial class RulesView : ShellPageBase {
         SetVis(_loadMoreRulesBtn, target < _filteredRules.Count);
     }
 
-    private sealed class BackgroundWorkSlot {
-        private CancellationTokenSource? _cts;
-        public int Seq { get; private set; }
-        public string InFlightKey { get; private set; } = "";
-        public bool IsActive => _cts is { IsCancellationRequested: false };
-        public bool IsRunning(string key) => Eq(InFlightKey, key) && IsActive;
-        public (int Seq, CancellationTokenSource Cts) Begin(string key) {
-            Cancel();
-            var cts = new CancellationTokenSource();
-            (_cts, InFlightKey) = (cts, key);
-            return (++Seq, cts);
-        }
-        public void Cancel() {
-            Seq++;
-            InFlightKey = "";
-            if (_cts is { } cts) {
-                _cts = null;
-                try { cts.Cancel(); } catch { }
-            }
-        }
-        public bool Complete(CancellationTokenSource cts) {
-            var owned = ReferenceEquals(_cts, cts);
-            if (owned) (_cts, InFlightKey) = (null, "");
-            try { cts.Dispose(); } catch { }
-            return owned;
-        }
-    }
     private sealed partial class LiveRuleRowControl : Grid {
         private readonly TextBlock _idxText = Txt(size: 11, subtle: true, mono: true),
             _payloadText = Txt(size: 12.5, mono: true, ellipsis: true);

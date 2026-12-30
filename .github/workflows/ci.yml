@@ -15,6 +15,7 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  PSSCRIPTANALYZER_VERSION: '1.25.0'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -24,6 +25,7 @@ jobs:
   lint-and-format:
     name: Lint & Format
     runs-on: windows-2025
+    timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
@@ -48,8 +50,14 @@ jobs:
           restore-keys: |
             nuget-${{ runner.os }}-win-x64-
 
+      - name: Cache PSScriptAnalyzer module
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Documents/PowerShell/Modules/PSScriptAnalyzer
+          key: psscriptanalyzer-${{ runner.os }}-${{ env.PSSCRIPTANALYZER_VERSION }}
+
       - name: Run shared lint and format checks
-        run: ./scripts/lint.ps1 -InstallModule
+        run: ./scripts/lint.ps1 -InstallModule -PSScriptAnalyzerVersion $env:PSSCRIPTANALYZER_VERSION
 
   build-and-verify:
     name: Build, Test & NativeAOT (${{ matrix.arch }})

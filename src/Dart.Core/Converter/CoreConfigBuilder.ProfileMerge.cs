@@ -97,32 +97,10 @@ public static partial class CoreConfigBuilder {
 
     private static void ValidateProfileMergeRootElement(JsonElement root, bool isEn) {
         string Err(string en, string zh) => isEn ? en : zh;
-        Dictionary<string, JsonElement> rootMap = new(CiCmp);
-        foreach (var p in root.EnumerateObject()) {
-            var k = p.Name.Trim();
-            if (ProhibitedMainConfigKeys.Contains(k))
-                throw new InvalidDataException(Err(
-                    $"Prohibited configuration key '{k}' is not allowed in override YAML.",
-                    $"覆写配置不允许使用受限配置项 “{k}”。"));
-            if (EqI(k, "external-controller") && p.Value.ValueKind != JK.Null) {
-                if (p.Value.ValueKind != JK.String || !IsLoopbackControllerAddress(p.Value.GetString()))
-                    throw new InvalidDataException(Err(
-                        "external-controller must bind to a loopback address (127.0.0.1, ::1, or localhost).",
-                        "external-controller 仅允许绑定到本地回环地址（127.0.0.1、::1 或 localhost）。"));
-            }
-            rootMap[k] = p.Value;
-        }
+        var rootMap = BuildValidatedRootMap(
+            root, isEn, "override YAML", "覆写配置", rejectManagedSections: false);
 
-        foreach (var rk in (ReadOnlySpan<string>)["prepend-rules", "rules", "append-rules"]) {
-            if (!TryGetNonNull(rootMap, rk, out var rEl)) continue;
-            if (rEl.ValueKind != JK.Array)
-                throw new InvalidDataException(Err($"{rk} must be a YAML sequence of rule strings.",
-                    $"{rk} 必须是规则字符串列表。"));
-            foreach (var item in rEl.EnumerateArray())
-                if (item.ValueKind != JK.String || string.IsNullOrWhiteSpace(item.GetString()))
-                    throw new InvalidDataException(Err($"{rk} entries must be non-empty strings.",
-                        $"{rk} 中的每一项必须为非空字符串。"));
-        }
+        ValidateRuleStringLists(rootMap, isEn);
 
         foreach (var pk in (ReadOnlySpan<string>)["prepend-proxies", "proxies", "append-proxies"]) {
             if (!TryGetNonNull(rootMap, pk, out var pEl)) continue;
@@ -184,34 +162,8 @@ public static partial class CoreConfigBuilder {
             }
         }
 
-        if (TryGetNonNull(rootMap, "hosts", out var hEl)) {
-            if (hEl.ValueKind != JK.Object)
-                throw new InvalidDataException(Err("hosts must be a YAML mapping.", "hosts 必须是 YAML 键值映射。"));
-            foreach (var hp in hEl.EnumerateObject()) {
-                if (string.IsNullOrWhiteSpace(hp.Name))
-                    throw new InvalidDataException(Err("hosts keys must be non-empty strings.", "hosts 键名不能为空。"));
-                if (hp.Value.ValueKind == JK.String) {
-                    if (string.IsNullOrWhiteSpace(hp.Value.GetString()))
-                        throw new InvalidDataException(Err(
-                            $"hosts entry '{hp.Name}' cannot be empty.", $"hosts 项 “{hp.Name}” 的值不能为空。"));
-                } else if (hp.Value.ValueKind == JK.Array) {
-                    foreach (var hi in hp.Value.EnumerateArray())
-                        if (hi.ValueKind != JK.String || string.IsNullOrWhiteSpace(hi.GetString()))
-                            throw new InvalidDataException(Err(
-                                $"hosts entry '{hp.Name}' must contain only non-empty strings.",
-                                $"hosts 项 “{hp.Name}” 的列表元素必须为非空字符串。"));
-                } else {
-                    throw new InvalidDataException(Err(
-                        $"hosts entry '{hp.Name}' must be a string or string list.",
-                        $"hosts 项 “{hp.Name}” 的值必须为字符串或字符串列表。"));
-                }
-            }
-        }
-
-        foreach (var mk in (ReadOnlySpan<string>)["dns", "sniffer"]) {
-            if (TryGetNonNull(rootMap, mk, out var mEl) && mEl.ValueKind != JK.Object)
-                throw new InvalidDataException(Err($"{mk} must be a YAML mapping.", $"{mk} 必须是 YAML 键值映射。"));
-        }
+        ValidateHostsMapping(rootMap, isEn);
+        ValidateRootMappingSections(rootMap, isEn, ["dns", "sniffer"]);
 
         foreach (var pk in (ReadOnlySpan<string>)["rule-providers", "proxy-providers"]) {
             if (!TryGetNonNull(rootMap, pk, out var pEl)) continue;

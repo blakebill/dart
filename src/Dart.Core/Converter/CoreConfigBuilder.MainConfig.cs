@@ -170,25 +170,8 @@ public static partial class CoreConfigBuilder {
                 "主配置文件大小超过 512 KB 限制。"));
 
         using var doc = ParseMainConfigToJsonDoc(normalized, isEn);
-        Dictionary<string, JsonElement> rootMap = new(CiCmp);
-        foreach (var p in doc.RootElement.EnumerateObject()) {
-            var k = p.Name.Trim();
-            if (ProhibitedMainConfigKeys.Contains(k))
-                throw new InvalidDataException(Err(
-                    $"Prohibited configuration key '{k}' is not allowed in main configuration.",
-                    $"主配置文件不允许使用受限配置项 “{k}”。"));
-            if (ManagedMainConfigSections.Contains(k))
-                throw new InvalidDataException(Err(
-                    $"Section '{k}' is managed automatically by Dart. Manage nodes and rules in Node Management or Routing Rules.",
-                    $"配置段「{k}」由 Dart 自动管理，请在「节点管理」或「分流规则」页面维护。"));
-            if (EqI(k, "external-controller") && p.Value.ValueKind != JK.Null) {
-                if (p.Value.ValueKind != JK.String || !IsLoopbackControllerAddress(p.Value.GetString()))
-                    throw new InvalidDataException(Err(
-                        "external-controller must bind to a loopback address (127.0.0.1, ::1, or localhost).",
-                        "external-controller 仅允许绑定到本地回环地址（127.0.0.1、::1 或 localhost）。"));
-            }
-            rootMap[k] = p.Value;
-        }
+        var rootMap = BuildValidatedRootMap(
+            doc.RootElement, isEn, "main configuration", "主配置文件", rejectManagedSections: true);
 
         int? nextMixed = null, nextTunMtu = null;
         string? nextMode = null, nextLog = null, nextTunStack = null, nextBindAddress = null;
@@ -308,43 +291,9 @@ public static partial class CoreConfigBuilder {
                 }
             }
         }
-        foreach (var rk in (ReadOnlySpan<string>)["prepend-rules", "rules", "append-rules"]) {
-            if (!TryGetNonNull(rootMap, rk, out var rEl)) continue;
-            if (rEl.ValueKind != JK.Array)
-                throw new InvalidDataException(Err($"{rk} must be a YAML sequence of rule strings.",
-                    $"{rk} 必须是规则字符串列表。"));
-            foreach (var item in rEl.EnumerateArray())
-                if (item.ValueKind != JK.String || string.IsNullOrWhiteSpace(item.GetString()))
-                    throw new InvalidDataException(Err($"{rk} entries must be non-empty strings.",
-                        $"{rk} 中的每一项必须为非空字符串。"));
-        }
-        if (TryGetNonNull(rootMap, "hosts", out var hEl)) {
-            if (hEl.ValueKind != JK.Object)
-                throw new InvalidDataException(Err("hosts must be a YAML mapping.", "hosts 必须是 YAML 键值映射。"));
-            foreach (var hp in hEl.EnumerateObject()) {
-                if (string.IsNullOrWhiteSpace(hp.Name))
-                    throw new InvalidDataException(Err("hosts keys must be non-empty strings.", "hosts 键名不能为空。"));
-                if (hp.Value.ValueKind == JK.String) {
-                    if (string.IsNullOrWhiteSpace(hp.Value.GetString()))
-                        throw new InvalidDataException(Err(
-                            $"hosts entry '{hp.Name}' cannot be empty.", $"hosts 项 “{hp.Name}” 的值不能为空。"));
-                } else if (hp.Value.ValueKind == JK.Array) {
-                    foreach (var hi in hp.Value.EnumerateArray())
-                        if (hi.ValueKind != JK.String || string.IsNullOrWhiteSpace(hi.GetString()))
-                            throw new InvalidDataException(Err(
-                                $"hosts entry '{hp.Name}' must contain only non-empty strings.",
-                                $"hosts 项 “{hp.Name}” 的列表元素必须为非空字符串。"));
-                } else {
-                    throw new InvalidDataException(Err(
-                        $"hosts entry '{hp.Name}' must be a string or string list.",
-                        $"hosts 项 “{hp.Name}” 的值必须为字符串或字符串列表。"));
-                }
-            }
-        }
-        foreach (var mk in (ReadOnlySpan<string>)["dns", "sniffer", "profile"]) {
-            if (TryGetNonNull(rootMap, mk, out var mEl) && mEl.ValueKind != JK.Object)
-                throw new InvalidDataException(Err($"{mk} must be a YAML mapping.", $"{mk} 必须是 YAML 键值映射。"));
-        }
+        ValidateRuleStringLists(rootMap, isEn);
+        ValidateHostsMapping(rootMap, isEn);
+        ValidateRootMappingSections(rootMap, isEn, ["dns", "sniffer", "profile"]);
 
         if (nextMixed.HasValue) targetSettings.MixedPort = nextMixed.Value;
         if (nextAllowLan.HasValue) targetSettings.AllowLan = nextAllowLan.Value;
@@ -361,6 +310,80 @@ public static partial class CoreConfigBuilder {
         if (nextDnsHijack.HasValue) targetSettings.TunDnsHijack = nextDnsHijack.Value;
         targetSettings.MainConfigYaml = normalized;
         return normalized;
+    }
+
+    private static Dictionary<string, JsonElement> BuildValidatedRootMap(
+        JsonElement root, bool isEn, string prohibitedContextEn, string prohibitedContextZh, bool rejectManagedSections) {
+        string Err(string en, string zh) => isEn ? en : zh;
+        Dictionary<string, JsonElement> rootMap = new(CiCmp);
+        foreach (var p in root.EnumerateObject()) {
+            var k = p.Name.Trim();
+            if (ProhibitedMainConfigKeys.Contains(k))
+                throw new InvalidDataException(Err(
+                    $"Prohibited configuration key '{k}' is not allowed in {prohibitedContextEn}.",
+                    $"{prohibitedContextZh}不允许使用受限配置项 “{k}”。"));
+            if (rejectManagedSections && ManagedMainConfigSections.Contains(k))
+                throw new InvalidDataException(Err(
+                    $"Section '{k}' is managed automatically by Dart. Manage nodes and rules in Node Management or Routing Rules.",
+                    $"配置段「{k}」由 Dart 自动管理，请在「节点管理」或「分流规则」页面维护。"));
+            if (EqI(k, "external-controller") && p.Value.ValueKind != JK.Null) {
+                if (p.Value.ValueKind != JK.String || !IsLoopbackControllerAddress(p.Value.GetString()))
+                    throw new InvalidDataException(Err(
+                        "external-controller must bind to a loopback address (127.0.0.1, ::1, or localhost).",
+                        "external-controller 仅允许绑定到本地回环地址（127.0.0.1、::1 或 localhost）。"));
+            }
+            rootMap[k] = p.Value;
+        }
+        return rootMap;
+    }
+
+    private static void ValidateRuleStringLists(Dictionary<string, JsonElement> rootMap, bool isEn) {
+        string Err(string en, string zh) => isEn ? en : zh;
+        foreach (var rk in (ReadOnlySpan<string>)["prepend-rules", "rules", "append-rules"]) {
+            if (!TryGetNonNull(rootMap, rk, out var rEl)) continue;
+            if (rEl.ValueKind != JK.Array)
+                throw new InvalidDataException(Err($"{rk} must be a YAML sequence of rule strings.",
+                    $"{rk} 必须是规则字符串列表。"));
+            foreach (var item in rEl.EnumerateArray())
+                if (item.ValueKind != JK.String || string.IsNullOrWhiteSpace(item.GetString()))
+                    throw new InvalidDataException(Err($"{rk} entries must be non-empty strings.",
+                        $"{rk} 中的每一项必须为非空字符串。"));
+        }
+    }
+
+    private static void ValidateHostsMapping(Dictionary<string, JsonElement> rootMap, bool isEn) {
+        string Err(string en, string zh) => isEn ? en : zh;
+        if (!TryGetNonNull(rootMap, "hosts", out var hEl)) return;
+        if (hEl.ValueKind != JK.Object)
+            throw new InvalidDataException(Err("hosts must be a YAML mapping.", "hosts 必须是 YAML 键值映射。"));
+        foreach (var hp in hEl.EnumerateObject()) {
+            if (string.IsNullOrWhiteSpace(hp.Name))
+                throw new InvalidDataException(Err("hosts keys must be non-empty strings.", "hosts 键名不能为空。"));
+            if (hp.Value.ValueKind == JK.String) {
+                if (string.IsNullOrWhiteSpace(hp.Value.GetString()))
+                    throw new InvalidDataException(Err(
+                        $"hosts entry '{hp.Name}' cannot be empty.", $"hosts 项 “{hp.Name}” 的值不能为空。"));
+            } else if (hp.Value.ValueKind == JK.Array) {
+                foreach (var hi in hp.Value.EnumerateArray())
+                    if (hi.ValueKind != JK.String || string.IsNullOrWhiteSpace(hi.GetString()))
+                        throw new InvalidDataException(Err(
+                            $"hosts entry '{hp.Name}' must contain only non-empty strings.",
+                            $"hosts 项 “{hp.Name}” 的列表元素必须为非空字符串。"));
+            } else {
+                throw new InvalidDataException(Err(
+                    $"hosts entry '{hp.Name}' must be a string or string list.",
+                    $"hosts 项 “{hp.Name}” 的值必须为字符串或字符串列表。"));
+            }
+        }
+    }
+
+    private static void ValidateRootMappingSections(
+        Dictionary<string, JsonElement> rootMap, bool isEn, ReadOnlySpan<string> sectionKeys) {
+        string Err(string en, string zh) => isEn ? en : zh;
+        foreach (var mk in sectionKeys) {
+            if (TryGetNonNull(rootMap, mk, out var mEl) && mEl.ValueKind != JK.Object)
+                throw new InvalidDataException(Err($"{mk} must be a YAML mapping.", $"{mk} 必须是 YAML 键值映射。"));
+        }
     }
 
     public static string ComputeMainConfigTopologyKey(string? mainConfigYaml) {

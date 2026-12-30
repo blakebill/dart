@@ -61,17 +61,23 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         _sortBy = "time", _statsGroupBy = "outbound", _lastLabelsKey = "", _stoppedRenderKey = "";
     private bool _sortDesc = true, _statsIncludeClosed = true, _hasRenderedSig, _stackedFilters;
     private int _boundLiveCount, _boundClosedCount, _boundStatsCount, _lastFilterSigHash;
+    private readonly BackgroundWorkSlot _projectionWork = new();
     private DateTimeOffset _lastRenderUtc = DateTimeOffset.UtcNow;
-    private ConnectionSnapshotView? _lastRenderedSnap;
+    private ConnectionSnapshotView? _lastRenderedSnap, _latestSnap;
     public override string TabKey => "conns";
     protected override TimeSpan BasePollInterval => TimeSpan.FromSeconds(1.0);
     protected override bool HasCachedSnapshot => _lastRenderedSnap != null;
+    protected override void OnPageLeft() { _projectionWork.Cancel(); base.OnPageLeft(); }
+    protected override void OnPageUnloaded() { _projectionWork.Cancel(); base.OnPageUnloaded(); }
     protected override void OnPollingStopped(bool clearCache) {
+        _projectionWork.Cancel();
         _stoppedRenderKey = "";
         if (clearCache) Ctrl.Connections.TrimForBackground();
         ClearListsAndPools();
     }
-    protected override void ReapplyCachedSnapshot(bool en) { if (_lastRenderedSnap != null) ApplySnapshotToUi(_lastRenderedSnap, en); }
+    protected override void ReapplyCachedSnapshot(bool en) {
+        if ((_latestSnap ?? _lastRenderedSnap) is { } snap) ScheduleSnapshotProjection(snap);
+    }
     protected override void OnResponsiveWidthChanged(double w, bool force) {
         var stacked = w > 0 && w < 580;
         if (force || stacked != _stackedFilters) {
@@ -108,7 +114,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         };
         _clearClosedCmd.Click += (_, _) => {
             Ctrl.Connections.ClearClosedHistory();
-            if (Ctrl.Connections.LastSnapshot is { } updated) ApplySnapshotToUi(updated, IsEn); else ReapplyCurrentSnapshot();
+            if (Ctrl.Connections.LastSnapshot is { } updated) { _latestSnap = updated; ScheduleSnapshotProjection(updated); } else ReapplyCurrentSnapshot();
         };
         _closeAllCmd.Click += async (_, _) => await CloseAndRefreshAsync(() => Ctrl.Api.CloseAllConnectionsAsync(), _closeAllCmd);
         var (modeHeaderGrid, applyModeW) = CreateReflowHeaderBar(viewModeBar,
@@ -144,7 +150,11 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         });
         void SwitchFromStats() { if (_viewMode == "stats") SetViewModeVisual("live", false); ReapplyCurrentSnapshot(); }
         _ctxMenu = new(
-            text => { SearchBox.Text = text; SwitchFromStats(); },
+            text => {
+                SuppressFilterEvents = true;
+                try { SearchBox.Text = text; } finally { SuppressFilterEvents = false; }
+                SwitchFromStats();
+            },
             ob => { _outboundFilter = ob; SwitchFromStats(); },
             conn => RunSafe(() => AD.ShowConnectionDetailsDialogAsync(XamlRoot, conn, IsEn)),
             (m, v, t) => RunSafe(async () => {
@@ -220,9 +230,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         if (!hasSel && _outboundFilter.Length > 0) AddItem($"{CleanStrategyName(_outboundFilter, lang)} (0)", _outboundFilter, true);
     }
     private void ReapplyCurrentSnapshot() {
+        SearchDebouncer?.Cancel();
         var (lang, en) = (Lang, IsEn); ApplyStaticLabels(lang);
-        if (!Ctrl.Core.IsRunning) ApplyStoppedState(en);
-        else if ((_lastRenderedSnap ?? Ctrl.Connections.LastSnapshot) is { } snap) ApplySnapshotToUi(snap, en);
+        if (!Ctrl.Core.IsRunning) { _projectionWork.Cancel(); ApplyStoppedState(en); } else if ((_latestSnap ?? _lastRenderedSnap ?? Ctrl.Connections.LastSnapshot) is { } snap) ScheduleSnapshotProjection(snap);
         else if (HasPollingError) SyncPollingErrorUi(en);
     }
     protected override void ApplyStaticLabels(string lang) {
@@ -253,7 +263,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         SetTip(_closeAllCmd, en ? "Disconnect all active connections (Alt+X)" : "断开当前全部活动连接 (Alt+X)");
     }
     private void ClearListsAndPools(bool trimPool = true) {
-        (_currentLiveFiltered, _currentClosedFiltered, _currentStats, _lastRenderedSnap, _hasRenderedSig) = ([], [], [], null, false);
+        (_currentLiveFiltered, _currentClosedFiltered, _currentStats, _lastRenderedSnap, _latestSnap, _hasRenderedSig) = ([], [], [], null, null, false);
         _boundLiveCount = _boundClosedCount = _boundStatsCount = 0;
         if (!Initialized) return;
         _liveRepeater.ItemsSource = null; if (_closedRepeater != null) _closedRepeater.ItemsSource = null;
@@ -309,6 +319,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
         return true;
     }
     protected override void ApplyStoppedState(bool en) {
+        _projectionWork.Cancel();
         ClearPollingError(clearLastSuccess: true);
         var stoppedKey = $"{en}|{ThemeKey}|{_viewMode}";
         if (Eq(_stoppedRenderKey, stoppedKey)) return;
@@ -326,11 +337,49 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     private ConnectionProjectionRequest CaptureProjectionRequest() => new(
         _viewMode, SearchBox.Text.Trim(), _netFilter, _routeFilter, _outboundFilter,
         _sortBy, _sortDesc, _statsGroupBy, _statsIncludeClosed);
+    private static int ComputeSnapshotSigHash(ConnectionSnapshotView snap, bool en, in ConnectionProjectionRequest req) =>
+        HashCode.Combine(HashCode.Combine(snap.Sequence, en, ThemeKey, req.ViewMode, req.Query, req.NetFilter),
+            req.RouteFilter, req.OutboundFilter, req.SortBy, req.SortDesc, req.StatsGroupBy, req.StatsIncludeClosed);
+    private void ScheduleSnapshotProjection(ConnectionSnapshotView snap) => _ = RunSnapshotProjectionSafeAsync(snap);
+    private async Task RunSnapshotProjectionSafeAsync(ConnectionSnapshotView snap) {
+        try { await ProjectAndApplySnapshotAsync(snap, pollSeq: null); } catch (OperationCanceledException) { } catch { }
+    }
+    private async Task ProjectAndApplySnapshotAsync(ConnectionSnapshotView snap, int? pollSeq) {
+        while (true) {
+            if (!Initialized || !IsPageActive) return;
+            if (pollSeq is { } ps && ps != RefreshSeq) return;
+            var req = CaptureProjectionRequest();
+            var en = IsEn;
+            var sigHash = ComputeSnapshotSigHash(snap, en, req);
+            if (_hasRenderedSig && ReferenceEquals(snap, _lastRenderedSnap) && sigHash == _lastFilterSigHash) {
+                _projectionWork.Cancel();
+                return;
+            }
+            var (projSeq, cts) = _projectionWork.Begin();
+            var ct = cts.Token;
+            var renderUtc = DateTimeOffset.UtcNow;
+            ConnectionProjectionResult projected;
+            try {
+                projected = await Task.Run(() => {
+                    ct.ThrowIfCancellationRequested();
+                    return ConnectionAnalytics.ProjectSnapshot(snap, req, renderUtc);
+                }, ct);
+            } catch (OperationCanceledException) {
+                return;
+            } finally {
+                _projectionWork.Complete(cts);
+            }
+            if (ct.IsCancellationRequested || projSeq != _projectionWork.Seq || !IsPageActive) return;
+            if (pollSeq is { } ps2 && ps2 != RefreshSeq) return;
+            if (CaptureProjectionRequest() != req) continue;
+            ApplySnapshotToUi(snap, IsEn, projected);
+            return;
+        }
+    }
     private void ApplySnapshotToUi(ConnectionSnapshotView snap, bool en, ConnectionProjectionResult? precomputed = null) {
         _stoppedRenderKey = "";
         var req = CaptureProjectionRequest();
-        var sigHash = HashCode.Combine(HashCode.Combine(snap.Sequence, en, ThemeKey, req.ViewMode, req.Query, req.NetFilter),
-            req.RouteFilter, req.OutboundFilter, req.SortBy, req.SortDesc, req.StatsGroupBy, req.StatsIncludeClosed);
+        var sigHash = ComputeSnapshotSigHash(snap, en, req);
         if (_hasRenderedSig && ReferenceEquals(snap, _lastRenderedSnap) && sigHash == _lastFilterSigHash) return;
         var renderUtc = precomputed?.RenderUtc ?? DateTimeOffset.UtcNow;
         (_hasRenderedSig, _lastRenderedSnap, _lastFilterSigHash, _lastRenderUtc) = (true, snap, sigHash, renderUtc);
@@ -369,16 +418,9 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
     protected override async Task FetchAndApplyLiveAsync(int seq, bool en) {
         var snap = await Ctrl.Connections.GetSnapshotAsync();
         if (seq != RefreshSeq || !IsPageActive) return;
+        _latestSnap = snap;
         AdjustPollInterval(snap.TotalConnections > ConnectionSnapshotService.MaxUiConnections ? 2.0 : 1.0);
-        var req = CaptureProjectionRequest();
-        var renderUtc = DateTimeOffset.UtcNow;
-        var projected = await Task.Run(() => ConnectionAnalytics.ProjectSnapshot(snap, req, renderUtc));
-        if (seq != RefreshSeq || !IsPageActive) return;
-        if (CaptureProjectionRequest() != req) {
-            ApplySnapshotToUi(snap, IsEn);
-            return;
-        }
-        ApplySnapshotToUi(snap, IsEn, projected);
+        await ProjectAndApplySnapshotAsync(snap, pollSeq: seq);
     }
 
     private sealed class ConnectionRowContextMenu {

@@ -45,7 +45,7 @@ public abstract partial class ShellPageBase : Page, IShellPage {
             if (LastViewportWidth > 0 && IsInEntranceSettle && Abs(e.NewSize.Width - LastViewportWidth) <= 20) return;
             LastViewportWidth = e.NewSize.Width; DispatchWidth(e.NewSize.Width, false);
         };
-        Unloaded += (_, _) => DetachHostScroll();
+        Unloaded += (_, _) => { DetachHostScroll(); OnPageUnloaded(); };
     }
     private void DispatchWidth(double width, bool force) { _widthHooks?.Invoke(width); OnResponsiveWidthChanged(width, force); }
     protected override void OnNavigatedTo(NavigationEventArgs e) {
@@ -100,6 +100,7 @@ public abstract partial class ShellPageBase : Page, IShellPage {
     protected virtual void OnViewportHeightChanged(double height) { }
     protected virtual void OnPageEntered(NavigationEventArgs e, bool wasInitialized) { }
     protected virtual void OnPageLeft() { }
+    protected virtual void OnPageUnloaded() { }
     protected virtual void OnHostScrolled(ScrollViewer sv) { }
     protected virtual Task RefreshCoreAsync(CoreRuntimeStatus? preloadedStatus, bool forceImmediate) => Task.CompletedTask;
 }
@@ -109,6 +110,7 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     private readonly Button _pollRetryBtn = UiKit.MakeBtn(fontSize: 12);
     private TimeSpan _desiredPollInterval;
     protected DispatcherQueueTimer? PollTimer;
+    protected SearchInputDebouncer? SearchDebouncer;
     protected Grid KpiGrid = null!;
     protected TextBlock[] KpiLabels = null!, KpiValues = null!;
     protected AutoSuggestBox SearchBox = null!;
@@ -122,7 +124,7 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     protected DateTimeOffset? LastPollSuccessUtc => _pollState.LastSuccessUtc;
     protected abstract TimeSpan BasePollInterval { get; }
     protected abstract bool HasCachedSnapshot { get; }
-    protected LivePollingPageBase() => Unloaded += (_, _) => SetPollingActive(false);
+    protected override void OnPageUnloaded() { SearchDebouncer?.Cancel(); SetPollingActive(false); }
     public override bool FocusSearchBox() => Initialized && SearchBox.Focus(FocusState.Keyboard);
     protected override void OnViewReady() {
         var lang = Lang;
@@ -179,6 +181,7 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
             return;
         }
         RefreshSeq++; PollTimer.Stop();
+        SearchDebouncer?.Cancel();
         ClearPollingError(clearCache);
         ApplyPollInterval();
         OnPollingStopped(clearCache);
@@ -196,16 +199,20 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
         OnLoc((_, en) => { if (_pollState.HasFailure) SyncPollingErrorUi(en); });
         (KpiGrid, KpiLabels, KpiValues, var applyKpiW) = UiKit.CreateKpiStrip(4, 620, customKpi, kpiSize, kpiSemi, kpiInit);
         OnWidth(applyKpiW); SearchBox = UiKit.CreateSearchBox(ph, searchW);
-        SearchBox.TextChanged += (_, _) => { if (!SuppressFilterEvents) onFilter(); };
-        SearchBox.QuerySubmitted += (_, _) => { if (!SuppressFilterEvents) onFilter(); };
+        SearchDebouncer = new(DispatcherQueue.GetForCurrentThread(), () => {
+            if (!SuppressFilterEvents && Initialized && IsPageActive) onFilter();
+        });
+        SearchBox.TextChanged += (s, a) => { if (!SuppressFilterEvents) SearchDebouncer.HandleTextChanged(s, a); };
+        SearchBox.QuerySubmitted += (_, _) => { if (!SuppressFilterEvents) SearchDebouncer.FlushNow(); };
         PauseCmd.Click += async (_, _) => {
             ApplyStaticLabels(Lang);
             if (PauseCmd.IsChecked != true) await RunSafe(() => RefreshLiveAsync(true));
         };
         ResetCmd.Click += (_, _) => {
+            SearchDebouncer.Cancel();
             SuppressFilterEvents = true;
             try { SearchBox.Text = ""; onReset(); } finally { SuppressFilterEvents = false; }
-            onFilter();
+            SearchDebouncer.FlushNow();
         };
     }
     protected async Task RefreshLiveAsync(bool forceLive) {
@@ -239,7 +246,7 @@ public abstract partial class LivePollingPageBase : ShellPageBase {
     protected override void OnPageEntered(NavigationEventArgs e, bool wasInit) {
         if (!HasInitialRender) RenderInitialStateSync(Lang); SetPollingActive(!Shell.IsHiddenInTray);
     }
-    protected override void OnPageLeft() { HasInitialRender = false; SetPollingActive(false); }
+    protected override void OnPageLeft() { SearchDebouncer?.Cancel(); HasInitialRender = false; SetPollingActive(false); }
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshLiveAsync(f);
     protected virtual bool RenderEmptyPollError(bool en, string errorMessage, string retryLabel, Action onRetry) => false;
     protected abstract void ApplyStaticLabels(string lang);

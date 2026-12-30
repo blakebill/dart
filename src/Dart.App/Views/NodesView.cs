@@ -72,9 +72,10 @@ public sealed partial class NodesView : ShellPageBase {
     private NodeRenderState[] _filteredStates = [];
     private long[] _sortKeys = [];
     private int _filteredCount, _boundPairsCount, _lastPairsRenderHash, _lastGroupsStructHash, _toolsTier = -1;
-    private bool _suppressRegionEvent, _isCompactWidth, _hasInitialSyncRender, _hasPairsRenderHash;
+    private bool _suppressRegionEvent, _isCompactWidth, _hasInitialSyncRender, _hasPairsRenderHash, _pendingSuggestUpdate;
     private long _initialEntranceUntilTick, _lastTestSweepUiAt;
     private DispatcherQueueTimer? _expandPairsTimer;
+    private SearchInputDebouncer? _searchDebouncer;
     private CoreRuntimeStatus _lastStatus = new();
     private HashSet<string> _lastSmartMembers = new(StringComparer.Ordinal);
     private Dictionary<string, int> _lastFallbackRanks = new(StringComparer.Ordinal);
@@ -94,9 +95,11 @@ public sealed partial class NodesView : ShellPageBase {
     public void SetSubTab(string subTab) => SwitchSubTab(subTab, true);
     internal void TriggerSearchSuggestionsForTest(string query) { EnsureBuilt(); UpdateSearchSuggestions(query); }
     public override bool FocusSearchBox() => Initialized && ActiveSubTab == "nodes" && _searchBox.Focus(FocusState.Keyboard);
-    protected override void OnPageLeft() { CancelInitialPairCap(); if (Initialized) _pairFactory?.TrimPool(); }
+    protected override void OnPageLeft() { CancelSearchDebounce(); CancelInitialPairCap(); if (Initialized) _pairFactory?.TrimPool(); }
+    protected override void OnPageUnloaded() { CancelSearchDebounce(); CancelInitialPairCap(); }
     protected override void OnViewportHeightChanged(double h) => _emptyStateHost.MinHeight = Clamp(h - 210, 100, 380);
     protected override Task RefreshCoreAsync(CoreRuntimeStatus? s, bool f) => RefreshAsync(s, f);
+    private void CancelSearchDebounce() { _pendingSuggestUpdate = false; _searchDebouncer?.Cancel(); }
     private void CancelInitialPairCap() { _initialEntranceUntilTick = 0; _expandPairsTimer?.Stop(); }
     private void SyncSubTabToolbar() {
         var g = ActiveSubTab == "groups"; SetVis(_nodeToolsCluster, !g);
@@ -119,7 +122,7 @@ public sealed partial class NodesView : ShellPageBase {
     }
     public void TrimForBackground() {
         (RefreshSeq, _hasInitialSyncRender, _hasPairsRenderHash) = (RefreshSeq + 1, false, false);
-        DetachHostScroll(); CancelInitialPairCap();
+        DetachHostScroll(); CancelSearchDebounce(); CancelInitialPairCap();
         _lastGroupsStructHash = _boundPairsCount = _filteredCount = 0;
         if (!Initialized) return;
         (_nodesRepeater.MinHeight, _nodesRepeater.ItemsSource) = (0, null);
@@ -135,18 +138,39 @@ public sealed partial class NodesView : ShellPageBase {
         static void PickSuggest(AutoSuggestBox s, object? item) {
             if (item is string c && c is not (NoResultsEn or NoResultsZh)) s.Text = c;
         }
+        _searchDebouncer = new(DispatcherQueue, () => {
+            if (!Initialized || !IsPageActive) return;
+            if (_pendingSuggestUpdate) {
+                _pendingSuggestUpdate = false;
+                UpdateSearchSuggestions(_searchBox.Text);
+            }
+            ApplyFilterAndSort();
+        });
         _searchBox.TextChanged += (s, a) => {
             CancelInitialPairCap();
-            if (a.Reason == AutoSuggestionBoxTextChangeReason.UserInput) UpdateSearchSuggestions(s.Text);
-            ApplyFilterAndSort();
+            if (a.Reason == AutoSuggestionBoxTextChangeReason.UserInput) {
+                if (string.IsNullOrWhiteSpace(s.Text)) {
+                    _pendingSuggestUpdate = false;
+                    UpdateSearchSuggestions(s.Text);
+                    _searchDebouncer.FlushNow();
+                } else {
+                    _pendingSuggestUpdate = true;
+                    _searchDebouncer.Schedule();
+                }
+            } else {
+                _pendingSuggestUpdate = false;
+                _searchDebouncer.FlushNow();
+            }
         };
         _searchBox.SuggestionChosen += (s, a) => PickSuggest(s, a.SelectedItem);
         _searchBox.QuerySubmitted += (s, a) => {
             CancelInitialPairCap(); PickSuggest(s, a.ChosenSuggestion);
-            s.IsSuggestionListOpen = false; ApplyFilterAndSort();
+            s.IsSuggestionListOpen = false;
+            _pendingSuggestUpdate = false;
+            _searchDebouncer.FlushNow();
         };
         var (sortDrop, syncSort) = CreateLocalizedRadioDropDown("NodeSortGroup", SortOptions, _sortMode, m => {
-            CancelInitialPairCap(); _sortMode = m;
+            CancelSearchDebounce(); CancelInitialPairCap(); _sortMode = m;
             ApplyFilterAndSort();
         }, "\uE8CB", "O");
         Id(sortDrop, "NodesSortDropDown");
@@ -208,7 +232,7 @@ public sealed partial class NodesView : ShellPageBase {
         });
         _regionSelectorBar.SelectionChanged += (_, _) => {
             if (_suppressRegionEvent || _regionSelectorBar.SelectedItem is not SelectorBarItem { Tag: string code }) return;
-            CancelInitialPairCap(); _activeRegionFilter = code;
+            CancelSearchDebounce(); CancelInitialPairCap(); _activeRegionFilter = code;
             ApplyFilterAndSort();
         };
         _regionBarCard = MakePanel(new ScrollViewer {
@@ -306,7 +330,7 @@ public sealed partial class NodesView : ShellPageBase {
         if (!_expandPairsTimer.IsRunning) _expandPairsTimer.Start();
     }
     private void SwitchSubTab(string subTab, bool suppressAnim) {
-        CancelInitialPairCap();
+        CancelSearchDebounce(); CancelInitialPairCap();
         ActiveSubTab = EqI(subTab, "groups") ? "groups" : "nodes";
         if (!Initialized) return;
         if (ActiveSubTab == "groups") { EnsureGroupsPaneBuilt(); RenderPolicyGroupsBody(Ctrl.GetCachedPolicyGroupsView(), IsEn); } else if (!_hasInitialSyncRender) RenderNodesInitialSync();

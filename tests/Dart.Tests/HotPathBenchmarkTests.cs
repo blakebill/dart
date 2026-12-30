@@ -2550,4 +2550,164 @@ public sealed class HotPathBenchmarkTests : IDisposable
 
         _output.WriteLine(md.ToString());
     }
+
+    [Fact]
+    public async Task SearchDebounceAndAsyncProjection_1000Connections_50kRules_BeforeAndAfter()
+    {
+        var nowUtc = new DateTimeOffset(2026, 12, 29, 12, 0, 0, TimeSpan.Zero);
+        var conns = BuildSyntheticConnections(1_000, nowUtc);
+        var snap = new ConnectionSnapshotView
+        {
+            Sequence = 1,
+            TotalConnections = conns.Count,
+            Rows = conns,
+            ClosedRows = []
+        };
+
+        var rules = new List<RuleDisplayItem>(50_000);
+        for (var i = 0; i < 50_000; i++)
+        {
+            var type = (i % 4) switch { 0 => "DOMAIN-SUFFIX", 1 => "IP-CIDR", 2 => "PROCESS-NAME", _ => "DOMAIN-KEYWORD" };
+            var payload = (i % 4) switch
+            {
+                0 => $"svc{i}.example.net",
+                1 => $"10.{(i / 256) % 256}.{i % 256}.0/24",
+                2 => $"worker{i % 50}.exe",
+                _ => $"cdn-node-{i}"
+            };
+            var target = (i % 3) switch { 0 => "Proxy", 1 => "DIRECT", _ => "REJECT" };
+            rules.Add(new RuleDisplayItem(i + 1, type, payload, target));
+        }
+
+        const string connQuery = "host12.exa";
+        const string ruleQuery = "svc1234.ex";
+        Assert.Equal(10, connQuery.Length);
+        Assert.Equal(10, ruleQuery.Length);
+
+        const int warmup = 2;
+        const int runs = 10;
+
+        // 1. Connections (1,000 items): 10 synchronous UI-thread keystroke passes vs 1 debounced background projection
+        ConnectionProjectionResult? beforeConnRes = null;
+        var beforeConnUiMs = MeasureMedianMs(() =>
+        {
+            for (var len = 1; len <= connQuery.Length; len++)
+            {
+                var req = new ConnectionProjectionRequest("live", connQuery[..len], "", "", "", "downTotal", true, "outbound", true);
+                beforeConnRes = ConnectionAnalytics.ProjectSnapshot(snap, req, nowUtc);
+            }
+        }, warmup, runs);
+
+        ConnectionProjectionResult? afterConnRes = null;
+        var afterConnPasses = 0;
+        var afterConnUiSamples = new double[runs];
+        var afterConnTotalSamples = new double[runs];
+        for (var iter = -warmup; iter < runs; iter++)
+        {
+            var passes = 0;
+            Task<ConnectionProjectionResult>? bgTask = null;
+            var currentText = "";
+            var gate = new SearchDebounceGate(() =>
+            {
+                passes++;
+                var req = new ConnectionProjectionRequest("live", currentText, "", "", "", "downTotal", true, "outbound", true);
+                bgTask = Task.Run(() => ConnectionAnalytics.ProjectSnapshot(snap, req, nowUtc));
+            }, static () => { }, static () => { });
+
+            var t0 = Stopwatch.GetTimestamp();
+            for (var len = 1; len <= connQuery.Length; len++)
+            {
+                currentText = connQuery[..len];
+                gate.Schedule();
+            }
+            gate.OnTimerTick();
+            var uiElapsedMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            afterConnRes = await bgTask!;
+            var totalElapsedMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            afterConnPasses = passes;
+            if (iter >= 0)
+            {
+                afterConnUiSamples[iter] = uiElapsedMs;
+                afterConnTotalSamples[iter] = totalElapsedMs;
+            }
+        }
+        var (afterConnUiP50, _, _, _, _) = Summarize(afterConnUiSamples);
+        var (afterConnTotalP50, _, _, _, _) = Summarize(afterConnTotalSamples);
+
+        Assert.Equal(1, afterConnPasses);
+        Assert.NotNull(beforeConnRes);
+        Assert.NotNull(afterConnRes);
+        Assert.Equal(beforeConnRes!.Rows.Select(static c => c.Id).ToArray(), afterConnRes!.Rows.Select(static c => c.Id).ToArray());
+        Assert.Equal(beforeConnRes.TcpCount, afterConnRes.TcpCount);
+        Assert.Equal(beforeConnRes.UdpCount, afterConnRes.UdpCount);
+
+        // 2. Rules (50,000 items): 10 synchronous UI-thread keystroke scans vs 1 debounced background LiveRuleFilter.FilterRules
+        List<RuleDisplayItem>? beforeRuleRes = null;
+        var beforeRuleUiMs = MeasureMedianMs(() =>
+        {
+            for (var len = 1; len <= ruleQuery.Length; len++)
+                beforeRuleRes = LiveRuleFilter.FilterRules(rules, 255, ruleQuery[..len]);
+        }, warmup, runs);
+
+        List<RuleDisplayItem>? afterRuleRes = null;
+        var afterRulePasses = 0;
+        var afterRuleUiSamples = new double[runs];
+        var afterRuleTotalSamples = new double[runs];
+        for (var iter = -warmup; iter < runs; iter++)
+        {
+            var passes = 0;
+            Task<List<RuleDisplayItem>>? bgTask = null;
+            var currentText = "";
+            var gate = new SearchDebounceGate(() =>
+            {
+                passes++;
+                var q = currentText;
+                bgTask = Task.Run(() => LiveRuleFilter.FilterRules(rules, 255, q));
+            }, static () => { }, static () => { });
+
+            var t0 = Stopwatch.GetTimestamp();
+            for (var len = 1; len <= ruleQuery.Length; len++)
+            {
+                currentText = ruleQuery[..len];
+                gate.Schedule();
+            }
+            gate.OnTimerTick();
+            var uiElapsedMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            afterRuleRes = await bgTask!;
+            var totalElapsedMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            afterRulePasses = passes;
+            if (iter >= 0)
+            {
+                afterRuleUiSamples[iter] = uiElapsedMs;
+                afterRuleTotalSamples[iter] = totalElapsedMs;
+            }
+        }
+        var (afterRuleUiP50, _, _, _, _) = Summarize(afterRuleUiSamples);
+        var (afterRuleTotalP50, _, _, _, _) = Summarize(afterRuleTotalSamples);
+
+        Assert.Equal(1, afterRulePasses);
+        Assert.NotNull(beforeRuleRes);
+        Assert.NotNull(afterRuleRes);
+        Assert.Equal(beforeRuleRes!.Select(static r => r.Index).ToArray(), afterRuleRes!.Select(static r => r.Index).ToArray());
+
+        Assert.True(afterConnUiP50 < beforeConnUiMs,
+            $"Expected debounced async connections UI-thread P50 ({afterConnUiP50:0.000}ms) < synchronous 10-keystroke P50 ({beforeConnUiMs:0.000}ms).");
+        Assert.True(afterRuleUiP50 < beforeRuleUiMs,
+            $"Expected debounced async rules UI-thread P50 ({afterRuleUiP50:0.000}ms) < synchronous 10-keystroke P50 ({beforeRuleUiMs:0.000}ms).");
+
+        var md = new StringBuilder();
+        md.AppendLine("| Dataset | Mode | Filter Passes (10 chars) | UI-Thread P50 (ms) | End-to-End P50 (ms) |");
+        md.AppendLine("|---|---|---:|---:|---:|");
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 1,000 Connections | Before (sync per keystroke) | 10 | {0:0.000} | {0:0.000} |\n", beforeConnUiMs);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 1,000 Connections | After (debounced + Task.Run) | {0} | {1:0.000} | {2:0.000} |\n",
+            afterConnPasses, afterConnUiP50, afterConnTotalP50);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 50,000 Rules | Before (sync per keystroke) | 10 | {0:0.000} | {0:0.000} |\n", beforeRuleUiMs);
+        md.AppendFormat(CultureInfo.InvariantCulture,
+            "| 50,000 Rules | After (debounced + Task.Run) | {0} | {1:0.000} | {2:0.000} |\n",
+            afterRulePasses, afterRuleUiP50, afterRuleTotalP50);
+        _output.WriteLine(md.ToString());
+    }
 }

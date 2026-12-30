@@ -770,3 +770,105 @@ public sealed class LivePollingStateTracker {
         return span.ToString();
     }
 }
+
+public sealed class SearchDebounceGate {
+    public const int DefaultDelayMs = 150;
+    private readonly Action _callback;
+    private readonly Action _startTimer;
+    private readonly Action _stopTimer;
+    private int _generation;
+    private bool _isPending;
+
+    public SearchDebounceGate(Action callback, Action startTimer, Action stopTimer) {
+        ArgumentNullException.ThrowIfNull(callback);
+        ArgumentNullException.ThrowIfNull(startTimer);
+        ArgumentNullException.ThrowIfNull(stopTimer);
+        (_callback, _startTimer, _stopTimer) = (callback, startTimer, stopTimer);
+    }
+
+    public bool IsPending => _isPending;
+
+    public void Schedule() {
+        _generation++;
+        _isPending = true;
+        _stopTimer();
+        _startTimer();
+    }
+
+    public void FlushNow() {
+        _generation++;
+        _isPending = false;
+        _stopTimer();
+        _callback();
+    }
+
+    public void Cancel() {
+        _generation++;
+        _isPending = false;
+        _stopTimer();
+    }
+
+    public void OnTimerTick() {
+        if (!_isPending) return;
+        var gen = _generation;
+        _isPending = false;
+        _stopTimer();
+        if (gen == _generation) _callback();
+    }
+}
+
+public sealed class BackgroundWorkSlot {
+    private CancellationTokenSource? _cts;
+    public int Seq { get; private set; }
+    public string InFlightKey { get; private set; } = "";
+    public bool IsActive => _cts is { IsCancellationRequested: false };
+    public bool IsRunning(string key) => Eq(InFlightKey, key) && IsActive;
+
+    public (int Seq, CancellationTokenSource Cts) Begin(string key = "") {
+        Cancel();
+        var cts = new CancellationTokenSource();
+        (_cts, InFlightKey) = (cts, key);
+        return (++Seq, cts);
+    }
+
+    public void Cancel() {
+        Seq++;
+        InFlightKey = "";
+        if (_cts is { } cts) {
+            _cts = null;
+            try { cts.Cancel(); } catch { }
+        }
+    }
+
+    public bool Complete(CancellationTokenSource cts) {
+        var owned = ReferenceEquals(_cts, cts);
+        if (owned) (_cts, InFlightKey) = (null, "");
+        try { cts.Dispose(); } catch { }
+        return owned;
+    }
+}
+
+public static class LiveRuleFilter {
+    public const int AsyncOffloadThreshold = 500;
+
+    public static bool MatchesQuery(RuleDisplayItem r, string q) =>
+        r.Payload.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+        r.TypeUpper.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+        r.Target.Contains(q, StringComparison.OrdinalIgnoreCase);
+
+    public static bool ShouldOffloadFullScan(int totalRuleCount, bool isPrefixNarrowing) =>
+        totalRuleCount > AsyncOffloadThreshold && !isPrefixNarrowing;
+
+    public static List<RuleDisplayItem> FilterRules(
+        IReadOnlyList<RuleDisplayItem> rules, byte catId, string query, CancellationToken ct = default) {
+        bool hasCat = catId != 255, hasQ = query.Length > 0;
+        var results = new List<RuleDisplayItem>(Math.Min(rules.Count, 256));
+        for (var i = 0; i < rules.Count; i++) {
+            if ((i & 255) == 0) ct.ThrowIfCancellationRequested();
+            var r = rules[i];
+            if ((!hasCat || r.CategoryId == catId) && (!hasQ || MatchesQuery(r, query)))
+                results.Add(r);
+        }
+        return results;
+    }
+}

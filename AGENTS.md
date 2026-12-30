@@ -75,8 +75,10 @@ If `PSScriptAnalyzer` is not installed locally, install it once with `Install-Mo
 Mirrors `build-and-verify` -> `Sync bundled Fletch and GeoData` in `.github/workflows/ci.yml`:
 
 ```powershell
-./scripts/fetch-core.ps1 -Arch $fletchArch
+./scripts/fetch-core.ps1 -Arch $fletchArch -AttestationPolicy require
 ```
+
+For local workstations without `gh` authentication, `scripts/fetch-core.ps1` keeps its default `auto` policy (or pass `-AttestationPolicy skip` to skip provenance checks while still enforcing SHA-256 verification).
 
 ### 3. Build & Run Unit Tests
 

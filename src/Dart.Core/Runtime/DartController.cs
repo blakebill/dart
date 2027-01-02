@@ -249,6 +249,9 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
             (opCt, preserveSys) => StartCoreUnlockedAsync(opCt, preserveSys),
             () => RunningProxyPort, () => _isDeepSleep, Toolbox.RedactForExport);
         _controlServer = new(Store, Core, Api, Connections, Toolbox, this, _customDataDir);
+        Store.SecretMaterialVersionChanged += _ => {
+            if (!_runtime.ShuttingDown) Toolbox.ScheduleSecretMatcherWarmup(onlyIfWarmed: true);
+        };
         Core.LogAdded += entry => LogAdded?.Invoke(entry);
         Core.UnexpectedExit += OnCoreUnexpectedExit;
     }

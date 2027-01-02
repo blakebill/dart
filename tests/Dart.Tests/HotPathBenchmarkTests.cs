@@ -1616,6 +1616,163 @@ public sealed class HotPathBenchmarkTests : IDisposable
     }
 
     [Fact]
+    public async Task ControlPipeServer_AndHarvestMainConfigSecrets_BeforeVsAfter_Benchmark()
+    {
+        const int subCount = 40;
+        const int nodesPerSub = 25;
+        const int runs = 8;
+
+        var benchDir = Path.Combine(_tempDir, "bench-ctrl-rpc-yaml-cache");
+        using var ctrl = new DartController(benchDir);
+        ctrl.Store.UpdateSettings(s =>
+        {
+            s.ControlMode = ControlConstants.ModeReadOnly;
+            s.MainConfigYaml = """
+                mixed-port: 7890
+                authentication:
+                  - "benchuser:benchMainAuthSecret01"
+                dns:
+                  nameserver:
+                    - https://dns.bench.example/mainDnsSecret01
+                """;
+            s.GlobalProfileMergeYaml = """
+                dns:
+                  fallback:
+                    - https://fallback.bench.example/globalMergeSecret02
+                extra:
+                  secret: benchGlobalNestedSecret02
+                """;
+        });
+
+        var overrideYamls = new List<string>(10);
+        for (var i = 0; i < subCount; i++)
+        {
+            var nodes = new List<ProxyNode>(nodesPerSub);
+            for (var n = 0; n < nodesPerSub; n++)
+            {
+                nodes.Add(new ProxyNode
+                {
+                    Name = $"Sub{i:D2}-N{n:D2}",
+                    Type = "trojan",
+                    Server = $"n-{i:D2}-{n:D2}.bench.example",
+                    Port = 443,
+                    Password = $"benchSub{i:D2}_N{n:D2}_secretPass"
+                });
+            }
+            var ovYaml = i < 10
+                ? $"dns:\n  nameserver:\n    - https://ov{i:D2}.bench.example/ovSecret{i:D2}\nextra:\n  secret: ovNestedSecret{i:D2}\n"
+                : null;
+            if (ovYaml != null) overrideYamls.Add(ovYaml);
+            ctrl.Store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i:D2}",
+                Name = $"Bench Sub {i:D2}",
+                Url = $"https://prov{i:D2}.bench.example/sub/urlTok{i:D2}",
+                Format = "clash",
+                OverrideYaml = ovYaml,
+                Nodes = nodes
+            }, makeActiveIfNone: i == 0);
+        }
+
+        const string sampleLine =
+            "[12:00:00] [INF] pass=benchSub39_N24_secretPass auth=benchMainAuthSecret01 ov=ovNestedSecret09";
+        for (var i = 0; i < 20; i++)
+            ctrl.Core.AppendGuiLog($"{sampleLine} line={i}");
+
+        // 1. Before vs After: ControlPipeServer list_logs cold-cache caller-thread sync time
+        var active = ctrl.Store.GetSubscription("sub-00")!;
+        var syncColdSamples = new double[runs];
+        string? baselineRedacted = null;
+        for (var r = 0; r < runs; r++)
+        {
+            var tb = new ToolboxService(ctrl.Store, ctrl.Core, ctrl.Api, () => Task.FromResult((active, new BuiltCoreConfig())));
+            var t0 = Stopwatch.GetTimestamp();
+            var redacted = tb.RedactForExport(sampleLine);
+            syncColdSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            baselineRedacted ??= redacted;
+            Assert.Equal(baselineRedacted, redacted);
+        }
+
+        var rpcCallerSyncSamples = new double[runs];
+        var rpcYieldedCount = 0;
+        for (var r = 0; r < runs; r++)
+        {
+            var tb = new ToolboxService(ctrl.Store, ctrl.Core, ctrl.Api, () => Task.FromResult((active, new BuiltCoreConfig())));
+            var server = new ControlPipeServer(ctrl.Store, ctrl.Core, ctrl.Api, ctrl.Connections, tb, ctrl);
+            var t0 = Stopwatch.GetTimestamp();
+            var task = server.DispatchRequestAsync(
+                new() { Id = $"b-{r}", Method = "list_logs", Params = new() { Limit = 20 } }, default);
+            rpcCallerSyncSamples[r] = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (!task.IsCompleted) rpcYieldedCount++;
+            var resp = await task;
+            Assert.True(resp.Ok);
+            Assert.Equal(1, tb.SecretMatcherBuildCountForTest);
+            Assert.All(resp.Data!.TrafficContext!.Logs, l =>
+            {
+                Assert.DoesNotContain("benchSub39_N24_secretPass", l.Message);
+                Assert.DoesNotContain("benchMainAuthSecret01", l.Message);
+                Assert.DoesNotContain("ovNestedSecret09", l.Message);
+            });
+        }
+
+        // 2. Before (cold uncached YAML parses) vs After (cached YAML reuse) for HarvestMainConfigSecrets
+        var s = ctrl.Store.GetSettings();
+        var coldParses = 0;
+        var warmParses = 0;
+        List<string> coldSecrets = [], warmSecrets = [];
+        List<string> coldUrls = [], warmUrls = [];
+
+        CoreConfigBuilder.ClearHarvestedYamlSecretsCacheForTest();
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => Interlocked.Increment(ref coldParses);
+        double coldYamlMs;
+        try
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            CoreConfigBuilder.HarvestMainConfigSecrets(s.MainConfigYaml, v => { if (v != null) coldSecrets.Add(v); }, u => { if (u != null) coldUrls.Add(u); });
+            CoreConfigBuilder.HarvestMainConfigSecrets(s.GlobalProfileMergeYaml, v => { if (v != null) coldSecrets.Add(v); }, u => { if (u != null) coldUrls.Add(u); });
+            foreach (var ov in overrideYamls)
+                CoreConfigBuilder.HarvestMainConfigSecrets(ov, v => { if (v != null) coldSecrets.Add(v); }, u => { if (u != null) coldUrls.Add(u); });
+            coldYamlMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => Interlocked.Increment(ref warmParses);
+        double warmYamlMs;
+        try
+        {
+            var t0 = Stopwatch.GetTimestamp();
+            CoreConfigBuilder.HarvestMainConfigSecrets(s.MainConfigYaml, v => { if (v != null) warmSecrets.Add(v); }, u => { if (u != null) warmUrls.Add(u); });
+            CoreConfigBuilder.HarvestMainConfigSecrets(s.GlobalProfileMergeYaml, v => { if (v != null) warmSecrets.Add(v); }, u => { if (u != null) warmUrls.Add(u); });
+            foreach (var ov in overrideYamls)
+                CoreConfigBuilder.HarvestMainConfigSecrets(ov, v => { if (v != null) warmSecrets.Add(v); }, u => { if (u != null) warmUrls.Add(u); });
+            warmYamlMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+
+        var syncStats = Summarize(syncColdSamples);
+        var rpcStats = Summarize(rpcCallerSyncSamples);
+
+        Assert.Equal(runs, rpcYieldedCount);
+        Assert.True(rpcStats.P50 < syncStats.P50,
+            $"Expected async ControlPipeServer list_logs caller-sync P50 ({rpcStats.P50:0.000}ms) < sync cold P50 ({syncStats.P50:0.000}ms).");
+        Assert.Equal(12, coldParses);
+        Assert.Equal(0, warmParses);
+        Assert.Equal(coldSecrets, warmSecrets);
+        Assert.Equal(coldUrls, warmUrls);
+
+        _output.WriteLine(
+            $"ControlPipeServer_ColdRpc_40Subs: SyncBaseline P50={syncStats.P50:0.000}ms | " +
+            $"AsyncRpcCallerSync P50={rpcStats.P50:0.000}ms (yielded {rpcYieldedCount}/{runs}) | " +
+            $"HarvestMainConfigSecrets_12Yamls: ColdParses={coldParses} ({coldYamlMs:0.000}ms) vs WarmParses={warmParses} ({warmYamlMs:0.000}ms)");
+    }
+
+    [Fact]
     public async Task LiveRepeaterAndBackgroundProjection_BeforeAfterBenchmark_300Connections()
     {
         const int maxConnections = 300;

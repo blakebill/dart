@@ -109,6 +109,7 @@ public sealed class AppStore {
     public long CustomRuleSetsVersion => Volatile.Read(ref _customRuleSetsVersion);
     public long StoreMutationVersion => Volatile.Read(ref _storeMutationVersion);
     public long SecretMaterialVersion => Volatile.Read(ref _secretMaterialVersion);
+    internal event Action<long>? SecretMaterialVersionChanged;
     public long StoreEpoch => Volatile.Read(ref _storeEpoch);
     public long SettingsRevision => WithLock(static i => i.SettingsRevision);
     public long SelectionRevision => WithLock(static i => i.SelectionRevision);
@@ -207,6 +208,11 @@ public sealed class AppStore {
         fn(idx); return 0;
     });
     private static void TryPostCommit(Action action) => Try(action);
+    private void NotifySecretMaterialVersionChanged(long version) {
+        var handlers = SecretMaterialVersionChanged;
+        if (handlers == null) return;
+        foreach (Action<long> handler in handlers.GetInvocationList()) Try(() => handler(version));
+    }
 
     private void CommitFast(
         Func<AppStoreIndex, bool> mutate,
@@ -578,6 +584,7 @@ public sealed class AppStore {
             if (timed) t_lastDiskWriteMs += Stopwatch.GetElapsedTime(diskT0).TotalMilliseconds;
         }
 
+        var prevSecretVer = Volatile.Read(ref _secretMaterialVersion);
         var waitT0 = timed ? Stopwatch.GetTimestamp() : 0L;
         lock (_gate) {
             var lockT0 = timed ? Stopwatch.GetTimestamp() : 0L;
@@ -590,6 +597,8 @@ public sealed class AppStore {
                 if (timed) t_lastGateHoldMs += Stopwatch.GetElapsedTime(lockT0).TotalMilliseconds;
             }
         }
+        var nextSecretVer = Volatile.Read(ref _secretMaterialVersion);
+        if (nextSecretVer != prevSecretVer) NotifySecretMaterialVersionChanged(nextSecretVer);
 
         if (preserveRecovery || (File.Exists(RecoveryMarkerPath) && candidate.Subscriptions.Count == 0)) return;
         if (skipBackupMirror && !IsBackupDegraded && File.Exists(ConfigBackupPath)) return;

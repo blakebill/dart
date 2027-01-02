@@ -1806,17 +1806,6 @@ public static partial class CoreConfigBuilder {
         return frag != null ? $"{bp}#{frag}" : bp;
     }
 
-    private static int MatchSpecificity(string[] parts, string domain) {
-        var best = 0;
-        foreach (var raw in parts) {
-            if (!IsExplicitPolicy(raw) || !WildcardMatch(raw, domain)) continue;
-            var p = raw.AsSpan().Trim().TrimEnd('.');
-            var exact = !p.StartsWith("+.") && !p.StartsWith("*.") && p[0] != '.' && !p.Contains('*');
-            best = Math.Max(best, exact ? 10_000 + p.Length : 1_000 + p.TrimStart(".*+").Length);
-        }
-        return best;
-    }
-
     internal static bool WildcardMatch(string pattern, string domain) {
         static bool EndsDot(ReadOnlySpan<char> d, ReadOnlySpan<char> s) =>
             d.Length > s.Length && d.EndsWith(s, Ci) && d[d.Length - s.Length - 1] == '.';

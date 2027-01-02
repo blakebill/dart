@@ -92,11 +92,6 @@ public static partial class CoreConfigBuilder {
         return sb.ToString();
     }
 
-    public static string? ValidateProfileMergeYaml(string? rawYaml, bool isEn) {
-        var (normalized, doc) = ParseAndValidateProfileMergeYaml(rawYaml, isEn);
-        using (doc) return normalized;
-    }
-
     internal static (string? Normalized, JsonDocument? Document) ParseAndValidateProfileMergeYaml(
         string? rawYaml, bool isEn,
         string? sizeLimitEn = null, string? sizeLimitZh = null,

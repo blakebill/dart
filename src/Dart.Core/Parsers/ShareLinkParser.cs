@@ -141,9 +141,6 @@ public static class ShareLinkParser {
         return "invalid-uri";
     }
 
-    public static ProxyNode? ParseSingleLink(string rawLink) =>
-        TryParseSingleLink(rawLink, out var node, out _) ? node : null;
-
     public static bool TryParseSingleLink(string rawLink, out ProxyNode? node, out string? failureReason) {
         (node, failureReason) = (null, null);
         if (string.IsNullOrWhiteSpace(rawLink)) { failureReason = "invalid-entry"; return false; }
@@ -588,8 +585,6 @@ public static class ShareLinkParser {
     }
 
     // --- Share Link Export ---
-    public static string? BuildShareLink(ProxyNode? node) => TryBuildShareLink(node, out var link) ? link : null;
-
     public static bool TryBuildShareLink(ProxyNode? n, out string link) {
         link = "";
         if (n == null || !string.IsNullOrEmpty(n.ProviderName)) return false;

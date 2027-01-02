@@ -350,8 +350,4 @@ public static class ReleaseNotesCatalog {
         entry = cand;
         return true;
     }
-
-    public static bool ShouldShowWhatsNew(
-        string? currentVersion, string? lastSeenVersion, bool hadExistingConfig, bool hasPendingUpdateMarker) =>
-        TryResolvePendingWhatsNew(currentVersion, lastSeenVersion, hadExistingConfig, hasPendingUpdateMarker, out _);
 }

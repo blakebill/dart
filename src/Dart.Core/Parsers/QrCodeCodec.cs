@@ -64,13 +64,6 @@ public static class QrCodeCodec {
         return true;
     }
 
-    public static QrCodeBgraBuffer EncodeBgra(
-        string text, int pixelsPerModule = DefaultPixelsPerModule, int borderModules = DefaultBorderModules) {
-        if (!TryEncodeBgra(text, out var buffer, out var error, pixelsPerModule, borderModules))
-            throw new ArgumentException(error ?? "Failed to encode QR code.", nameof(text));
-        return buffer;
-    }
-
     public static bool TryEncodeBgra(
         string? text, out QrCodeBgraBuffer buffer, out string? error,
         int pixelsPerModule = DefaultPixelsPerModule, int borderModules = DefaultBorderModules) {

@@ -456,8 +456,6 @@ public sealed class BackupService(AppStore store, ProfileHistoryStore history, T
         store.ReplaceSnapshot(prepared.Document.Data);
     }
 
-    public void RestoreSelectedBackup(string token) => CommitPreparedRestore(PrepareRestore(token));
-
     public static (BackupDocument Document, string Digest) LoadAndValidateBackup(string filePath) {
         var info = new FileInfo(filePath);
         if (!info.Exists) throw new FileNotFoundException("Backup file does not exist.", filePath);

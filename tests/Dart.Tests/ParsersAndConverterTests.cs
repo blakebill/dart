@@ -419,7 +419,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     {
         // 1. ShareLinkParser preserves '+' in Reality pbk & passwords and parses VLESS insecure
         var vlessPlus = "vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?security=reality&sni=example.com&pbk=abc+def+123&allowInsecure=1#JP+Node";
-        var parsedVless = ShareLinkParser.ParseSingleLink(vlessPlus);
+        Assert.True(ShareLinkParser.TryParseSingleLink(vlessPlus, out var parsedVless, out _));
         Assert.NotNull(parsedVless);
         Assert.Equal("abc+def+123", parsedVless!.Reality?.PublicKey);
         Assert.True(parsedVless.SkipCertVerify);
@@ -1503,7 +1503,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Empty(ctrl.Store.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []);
 
         var summary = ctrl.Backups.SelectBackupFile(backupFile);
-        ctrl.Backups.RestoreSelectedBackup(summary.Token);
+        ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(summary.Token));
         var reloadedStore = new AppStore(storeDir);
         Assert.Equal([jp.Name, hk.Name], (reloadedStore.GetSubscriptionMetadata("fb-live")!.FallbackNodes ?? []).Select(e => e.Name).ToList());
     }
@@ -1772,20 +1772,21 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal(32, System.Buffers.Text.Base64Url.DecodeFromChars(k1).Length);
 
         // 2. Minimal halo:// link (portless defaults to 443, defaults omitted on export)
-        var minNode = ShareLinkParser.ParseSingleLink("halo://k9_A-bc123@example.com#HALO%20Node");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://k9_A-bc123@example.com#HALO%20Node", out var minNode, out _));
         Assert.NotNull(minNode);
         Assert.Equal(("halo", "example.com", 443, "k9_A-bc123", "auto", "auto", "HALO Node"),
             (minNode!.Type, minNode.Server, minNode.Port, minNode.Password, minNode.Network, minNode.Flow, minNode.Name));
         Assert.Null(minNode.H2Opts);
         Assert.Null(minNode.SkipCertVerify);
         Assert.Null(minNode.UdpRelayMode);
-        Assert.Equal("halo://k9_A-bc123@example.com:443#HALO%20Node", ShareLinkParser.BuildShareLink(minNode));
+        Assert.True(ShareLinkParser.TryBuildShareLink(minNode, out var minLink));
+        Assert.Equal("halo://k9_A-bc123@example.com:443#HALO%20Node", minLink);
 
         // 3. Full query params, aliases (peer/net/insecure=yes), path+host, IPv6, port-hop-interval, dialer-proxy
         var fullLink = "halo://a%2Fb%3Dc%40d%3Ae@[2001:db8::1]:8443?peer=cdn.example.com&net=h2&flow=halo-cdn" +
                        "&path=%2Fapi%2Fv2&host=a.example.com,b.example.com&alpn=h3,h2&insecure=yes" +
                        "&obfs=salamander&obfs-password=obfs%40pw&port-hop-interval=0&dialer-proxy=HK-Transit#HALO%20CDN";
-        var fullNode = ShareLinkParser.ParseSingleLink(fullLink);
+        Assert.True(ShareLinkParser.TryParseSingleLink(fullLink, out var fullNode, out _));
         Assert.NotNull(fullNode);
         Assert.Equal(("2001:db8::1", 8443, "a/b=c@d:e", "cdn.example.com", "h2", "halo-cdn", "/api/v2", 0, "HK-Transit"),
             (fullNode!.Server, fullNode.Port, fullNode.Password, fullNode.Servername, fullNode.Network, fullNode.Flow,
@@ -1795,15 +1796,14 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(fullNode.SkipCertVerify);
         Assert.Equal(("salamander", "obfs@pw"), (fullNode.Obfs, fullNode.ObfsPassword));
 
-        var exported = ShareLinkParser.BuildShareLink(fullNode);
-        Assert.NotNull(exported);
-        Assert.Contains("sni=cdn.example.com", exported!);
+        Assert.True(ShareLinkParser.TryBuildShareLink(fullNode, out var exported));
+        Assert.Contains("sni=cdn.example.com", exported);
         Assert.Contains("type=h2&flow=halo-cdn", exported);
         Assert.Contains("path=%2Fapi%2Fv2", exported);
         Assert.Contains("insecure=1", exported);
         Assert.Contains("obfs=salamander&obfs-password=obfs%40pw", exported);
         Assert.Contains("port-hop-interval=0", exported);
-        var reparsed = ShareLinkParser.ParseSingleLink(exported);
+        Assert.True(ShareLinkParser.TryParseSingleLink(exported, out var reparsed, out _));
         Assert.NotNull(reparsed);
         Assert.Equal((fullNode.Password, fullNode.Server, fullNode.Port, fullNode.Servername, fullNode.Network,
             fullNode.Flow, fullNode.H2Opts?.Path, fullNode.Obfs, fullNode.ObfsPassword, fullNode.PortHopInterval, fullNode.DialerProxy),
@@ -1814,15 +1814,17 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.True(reparsed.SkipCertVerify);
 
         // 4. flow=halo-cdn without type defaults network to h2; stray host without path omits h2-opts; allowInsecure=yes works
-        var cdnAuto = ShareLinkParser.ParseSingleLink("halo://secret@cdn.test:443?flow=halo-cdn&host=ignored.test&allowInsecure=yes#CdnAuto");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@cdn.test:443?flow=halo-cdn&host=ignored.test&allowInsecure=yes#CdnAuto", out var cdnAuto, out _));
         Assert.NotNull(cdnAuto);
         Assert.Equal(("h2", "halo-cdn", true), (cdnAuto!.Network, cdnAuto.Flow, cdnAuto.SkipCertVerify == true));
         Assert.Null(cdnAuto.H2Opts);
-        Assert.DoesNotContain("path=", ShareLinkParser.BuildShareLink(cdnAuto)!);
-        Assert.DoesNotContain("host=", ShareLinkParser.BuildShareLink(cdnAuto)!);
+        Assert.True(ShareLinkParser.TryBuildShareLink(cdnAuto, out var cdnAutoLink));
+        Assert.DoesNotContain("path=", cdnAutoLink);
+        Assert.DoesNotContain("host=", cdnAutoLink);
 
         // 5. Missing password rejected; base64 halo:// subscription decoded; redaction strips credentials; provider stub supported
-        Assert.Null(ShareLinkParser.ParseSingleLink("halo://@example.com:443#NoPass"));
+        Assert.False(ShareLinkParser.TryParseSingleLink("halo://@example.com:443#NoPass", out var noPassNode, out _));
+        Assert.Null(noPassNode);
         var subParsed = SubscriptionService.ParseContent(Convert.ToBase64String(Encoding.UTF8.GetBytes($"halo://{k1}@sub.example.com:443#B64-HALO\n")));
         Assert.Equal(("links", "halo", k1), (subParsed.Format, Assert.Single(subParsed.Nodes).Type, subParsed.Nodes[0].Password));
         var haloRedactStore = new AppStore(Path.Combine(_tempDir, "redact-halo"));
@@ -1835,7 +1837,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("HALO", "Halo".ToUpperInvariant());
         var provStub = new ProxyNode { Name = "Provider-HALO", Type = "halo", Server = "prov", Port = 443, ProviderName = "prov" };
         Assert.True(ProxyProtocolCatalog.IsNodeSupported(provStub, out _));
-        Assert.Null(ShareLinkParser.BuildShareLink(provStub));
+        Assert.False(ShareLinkParser.TryBuildShareLink(provStub, out _));
 
         // 6. udp-relay-mode share-link import/export, aliases, auto omission, and rejection
         Assert.Equal(("auto", "quic", "quic", "stream", "stream", "stream", "auto"),
@@ -1843,48 +1845,57 @@ public sealed class ParsersAndConverterTests : IDisposable
              ProxyProtocolCatalog.NormalizeHaloUdpRelayMode("native"), ProxyProtocolCatalog.NormalizeHaloUdpRelayMode("stream"),
              ProxyProtocolCatalog.NormalizeHaloUdpRelayMode("h2"), ProxyProtocolCatalog.NormalizeHaloUdpRelayMode("tcp"),
              ProxyProtocolCatalog.NormalizeHaloUdpRelayMode("auto")));
-        var umStream = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=stream#UmStream");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=stream#UmStream", out var umStream, out _));
         Assert.Equal("stream", umStream!.UdpRelayMode);
-        var umStreamLink = ShareLinkParser.BuildShareLink(umStream);
-        Assert.Contains("udp-relay-mode=stream", umStreamLink!);
-        Assert.Equal("stream", ShareLinkParser.ParseSingleLink(umStreamLink!)!.UdpRelayMode);
+        Assert.True(ShareLinkParser.TryBuildShareLink(umStream, out var umStreamLink));
+        Assert.Contains("udp-relay-mode=stream", umStreamLink);
+        Assert.True(ShareLinkParser.TryParseSingleLink(umStreamLink, out var umStreamReparsed, out _));
+        Assert.Equal("stream", umStreamReparsed!.UdpRelayMode);
 
-        var umQuic = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=quic#UmQuic");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=quic#UmQuic", out var umQuic, out _));
         Assert.Equal("quic", umQuic!.UdpRelayMode);
-        var umQuicLink = ShareLinkParser.BuildShareLink(umQuic);
-        Assert.Contains("udp-relay-mode=quic", umQuicLink!);
-        Assert.Equal("quic", ShareLinkParser.ParseSingleLink(umQuicLink!)!.UdpRelayMode);
+        Assert.True(ShareLinkParser.TryBuildShareLink(umQuic, out var umQuicLink));
+        Assert.Contains("udp-relay-mode=quic", umQuicLink);
+        Assert.True(ShareLinkParser.TryParseSingleLink(umQuicLink, out var umQuicReparsed, out _));
+        Assert.Equal("quic", umQuicReparsed!.UdpRelayMode);
 
-        Assert.Equal("stream", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=h2#UmH2")!.UdpRelayMode);
-        Assert.Equal("stream", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=tcp#UmTcp")!.UdpRelayMode);
-        Assert.Equal("quic", ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=native#UmNative")!.UdpRelayMode);
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=h2#UmH2", out var umH2, out _));
+        Assert.Equal("stream", umH2!.UdpRelayMode);
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp_relay_mode=tcp#UmTcp", out var umTcp, out _));
+        Assert.Equal("stream", umTcp!.UdpRelayMode);
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=native#UmNative", out var umNative, out _));
+        Assert.Equal("quic", umNative!.UdpRelayMode);
 
-        var umAuto = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=auto#UmAuto");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=auto#UmAuto", out var umAuto, out _));
         Assert.Equal("auto", umAuto!.UdpRelayMode);
-        Assert.DoesNotContain("udp-relay-mode", ShareLinkParser.BuildShareLink(umAuto)!);
+        Assert.True(ShareLinkParser.TryBuildShareLink(umAuto, out var umAutoLink));
+        Assert.DoesNotContain("udp-relay-mode", umAutoLink);
 
-        var umBad = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=invalid-mode#UmBad");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?udp-relay-mode=invalid-mode#UmBad", out var umBad, out _));
         Assert.Equal("invalid-mode", umBad!.UdpRelayMode);
         Assert.False(ProxyProtocolCatalog.IsNodeSupported(umBad, out var umBadReason));
         Assert.Equal("halo-udp-relay-mode:invalid-mode", umBadReason);
         Assert.Equal("HALO UDP (invalid-mode)", CoreConfigBuilder.FormatCompatibilityReason(umBadReason, true));
-        Assert.Null(ShareLinkParser.BuildShareLink(umBad));
+        Assert.False(ShareLinkParser.TryBuildShareLink(umBad, out _));
 
-        var umCdnQuic = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?flow=halo-cdn&udp-relay-mode=quic#UmCdnQuic");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?flow=halo-cdn&udp-relay-mode=quic#UmCdnQuic", out var umCdnQuic, out _));
         Assert.False(ProxyProtocolCatalog.IsNodeSupported(umCdnQuic!, out var umCdnReason));
         Assert.Equal("halo-cdn-transport", umCdnReason);
-        Assert.Null(ShareLinkParser.BuildShareLink(umCdnQuic));
+        Assert.False(ShareLinkParser.TryBuildShareLink(umCdnQuic, out _));
 
         // 7. ?network= & ?udp-mode= / ?udp_mode= share-link aliases, redundant export omission, and unified display feature tags
-        var netH2 = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=h2&udp-mode=stream#NetH2");
-        var netTcp = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=tcp&flow=halo-splice&udp_mode=stream#NetTcp");
-        var netH3 = ShareLinkParser.ParseSingleLink("halo://secret@edge.test:443?network=h3&udp_mode=quic#NetH3");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?network=h2&udp-mode=stream#NetH2", out var netH2, out _));
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?network=tcp&flow=halo-splice&udp_mode=stream#NetTcp", out var netTcp, out _));
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@edge.test:443?network=h3&udp_mode=quic#NetH3", out var netH3, out _));
         Assert.Equal(("h2", "stream"), (netH2!.Network, netH2.UdpRelayMode));
         Assert.Equal(("tcp", "halo-splice", "stream"), (netTcp!.Network, netTcp.Flow, netTcp.UdpRelayMode));
         Assert.Equal(("quic", "quic"), (netH3!.Network, netH3.UdpRelayMode));
-        Assert.Equal("halo://secret@edge.test:443?type=h2#NetH2", ShareLinkParser.BuildShareLink(netH2));
-        Assert.Equal("halo://secret@edge.test:443?type=tcp#NetTcp", ShareLinkParser.BuildShareLink(netTcp));
-        Assert.Equal("halo://secret@edge.test:443?type=quic&udp-relay-mode=quic#NetH3", ShareLinkParser.BuildShareLink(netH3));
+        Assert.True(ShareLinkParser.TryBuildShareLink(netH2, out var netH2Link));
+        Assert.True(ShareLinkParser.TryBuildShareLink(netTcp, out var netTcpLink));
+        Assert.True(ShareLinkParser.TryBuildShareLink(netH3, out var netH3Link));
+        Assert.Equal("halo://secret@edge.test:443?type=h2#NetH2", netH2Link);
+        Assert.Equal("halo://secret@edge.test:443?type=tcp#NetTcp", netTcpLink);
+        Assert.Equal("halo://secret@edge.test:443?type=quic&udp-relay-mode=quic#NetH3", netH3Link);
 
         Assert.Equal(["AUTO"], CoreConfigBuilder.GetHaloFeatureTags(minNode));
         Assert.Equal(["AUTO", "UDP-STREAM"], CoreConfigBuilder.GetHaloFeatureTags(umStream));
@@ -1996,7 +2007,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         var restoreDir = Path.Combine(_tempDir, "halo-restore");
         var restoreStore = new AppStore(restoreDir);
         var restoreSvc = new BackupService(restoreStore, new ProfileHistoryStore(restoreDir));
-        restoreSvc.RestoreSelectedBackup(restoreSvc.SelectBackupFile(bakPath).Token);
+        restoreSvc.CommitPreparedRestore(restoreSvc.PrepareRestore(restoreSvc.SelectBackupFile(bakPath).Token));
         var restored = restoreStore.GetCustomNode(saved.Id);
         Assert.Equal((0, "halo-splice", "stream"), (restored!.Node.PortHopInterval, restored.Node.Flow, restored.Node.UdpRelayMode));
     }
@@ -2032,11 +2043,11 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.DoesNotContain("path: /\"", built.Yaml);
 
         // 2. Share link short aliases (type=h3, flow=splice/cdn) and path=/ ignored
-        var linkAlias = ShareLinkParser.ParseSingleLink("halo://secret@1.2.3.4:443?type=h3&flow=splice&path=/&sni=www.bing.com#Alias");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@1.2.3.4:443?type=h3&flow=splice&path=/&sni=www.bing.com#Alias", out var linkAlias, out _));
         Assert.NotNull(linkAlias);
         Assert.Equal(("quic", "halo-splice", "www.bing.com", (string?)null),
             (linkAlias!.Network, linkAlias.Flow, linkAlias.Servername, linkAlias.H2Opts?.Path));
-        var linkCdn = ShareLinkParser.ParseSingleLink("halo://secret@1.2.3.4:443?flow=cdn#Cdn");
+        Assert.True(ShareLinkParser.TryParseSingleLink("halo://secret@1.2.3.4:443?flow=cdn#Cdn", out var linkCdn, out _));
         Assert.Equal(("h2", "halo-cdn"), (linkCdn!.Network, linkCdn.Flow));
 
         // 3. Bare YAML proxy snippet paste without top-level `proxies:` header (sequence item & bare mapping)
@@ -2414,7 +2425,7 @@ public sealed class ParsersAndConverterTests : IDisposable
 
         foreach (var (payload, expectedKind) in cases)
         {
-            var bgra = QrCodeCodec.EncodeBgra(payload, pixelsPerModule: 6, borderModules: 4);
+            Assert.True(QrCodeCodec.TryEncodeBgra(payload, out var bgra, out var encodeErr, pixelsPerModule: 6, borderModules: 4), encodeErr);
             Assert.True(bgra.Width > 0);
             Assert.Equal(bgra.Width, bgra.Height);
             Assert.Equal(bgra.Width * bgra.Height * 4, bgra.Pixels.Length);
@@ -2441,7 +2452,8 @@ public sealed class ParsersAndConverterTests : IDisposable
         // Empty and oversized payloads fail cleanly
         Assert.False(QrCodeCodec.TryEncodeBgra("", out _, out var emptyErr));
         Assert.False(string.IsNullOrWhiteSpace(emptyErr));
-        Assert.Throws<ArgumentException>(() => QrCodeCodec.EncodeBgra("   "));
+        Assert.False(QrCodeCodec.TryEncodeBgra("   ", out _, out var whitespaceErr));
+        Assert.False(string.IsNullOrWhiteSpace(whitespaceErr));
 
         var oversized = new string('A', QrCodeCodec.MaxPayloadLength + 1);
         Assert.False(QrCodeCodec.TryEncodeBgra(oversized, out _, out var oversizedErr));
@@ -2457,7 +2469,7 @@ public sealed class ParsersAndConverterTests : IDisposable
     public void QrCodeCodec_TryDecodeBgra_DecodesInvertedBgraAndComputesBoundedDimensions()
     {
         const string sample = "vless://11111111-2222-3333-4444-555555555555@example.com:443#InvertedBgra";
-        var bgra = QrCodeCodec.EncodeBgra(sample, pixelsPerModule: 6, borderModules: 4);
+        Assert.True(QrCodeCodec.TryEncodeBgra(sample, out var bgra, out var encodeErr, pixelsPerModule: 6, borderModules: 4), encodeErr);
 
         var invertedBgra = new byte[bgra.Pixels.Length];
         for (var p = 0; p < invertedBgra.Length; p += 4)

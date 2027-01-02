@@ -27,6 +27,7 @@ public readonly record struct TransactionTimingBreakdown(
     double LockWaitMs, double LockHoldMs, double CloneMs, double SerializeMs, double DiskWriteMs,
     double TotalMs, long AllocatedBytes, double WriteLockWaitMs = 0, double WriteLockHoldMs = 0);
 public readonly record struct StoreStateStamp(long StoreEpoch, long StoreMutationVersion, long CustomNodesVersion);
+public readonly record struct ActiveProfileSummary(SubscriptionMetadata? ActiveSubscription, int SubscriptionCount, int EnabledCustomNodeCount);
 public sealed record StoreDesiredInputsSnapshot(
     StoreStateStamp Stamp, long LocalRulesRevision, long SettingsRevision, long SelectionRevision,
     string? ActiveSubId, SubscriptionMetadata? ActiveSubMetadata, bool HasEnabledCustomNodes,
@@ -1257,6 +1258,25 @@ public sealed class AppStore {
 
     public SubscriptionMetadata? GetSubscriptionMetadata(string? id) => string.IsNullOrWhiteSpace(id) ? null
         : WithLock(i => i.Subscriptions.FirstOrDefault(x => x.Id == id) is { } s ? ToMetadataCopy(s) : null);
+
+    public ActiveProfileSummary GetActiveProfileSummary(string? activeProfileId) {
+        lock (_gate) {
+            var subs = _index.Subscriptions;
+            SubscriptionMetadata? activeSub = null;
+            if (!string.IsNullOrWhiteSpace(activeProfileId) && !Eq(activeProfileId, AC.CustomOnlyProfileId)) {
+                foreach (var s in subs) {
+                    if (!Eq(s.Id, activeProfileId)) continue;
+                    activeSub = ToMetadataCopy(s);
+                    break;
+                }
+            }
+            var enabledCustomNodes = 0;
+            foreach (var c in _index.CustomNodes) {
+                if (c.Enabled) enabledCustomNodes++;
+            }
+            return new(activeSub, subs.Count, enabledCustomNodes);
+        }
+    }
 
     public void SetSubscriptionFallbackNodes(string id, IReadOnlyList<FallbackNodeEntry>? entries) => Transact(i => {
         var e = FindSubOrThrow(i, id);

@@ -4113,4 +4113,44 @@ public sealed class UiLogicAndRegressionTests
         Assert.Contains("ProfilesRenderHelper.ComputeLocalNodeContentHash(", profilesSrc, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncStaticList(", profilesSrc, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void DashboardView_SourceGuard_UsesLightweightProfileSummaryAndPersistentTelemetrySlots()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "Dart.sln")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+
+        var dashSrc = File.ReadAllText(Path.Combine(dir!.FullName, "src", "Dart.App", "Views", "DashboardView.cs"));
+        var start = dashSrc.IndexOf("private void RenderActiveSubSummary(", StringComparison.Ordinal);
+        Assert.True(start >= 0, "Could not locate RenderActiveSubSummary in DashboardView.cs.");
+        var end = dashSrc.IndexOf("private void RenderEventsList(", start, StringComparison.Ordinal);
+        Assert.True(end > start, "Could not locate RenderEventsList after RenderActiveSubSummary in DashboardView.cs.");
+        var body = dashSrc[start..end];
+
+        // Version-gated summary read without full subscription/custom-node cloning
+        Assert.Contains("store.StoreEpoch", body, StringComparison.Ordinal);
+        Assert.Contains("store.StoreMutationVersion", body, StringComparison.Ordinal);
+        Assert.Contains("store.CustomNodesVersion", body, StringComparison.Ordinal);
+        Assert.Contains("st.ActiveProfileId", body, StringComparison.Ordinal);
+        Assert.Contains("store.GetActiveProfileSummary(", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("ListSubscriptions(", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("ListCustomNodes(", body, StringComparison.Ordinal);
+
+        // Structural hash includes local calendar day and theme, excludes telemetry counters
+        Assert.Contains("DateOnly.FromDateTime(DateTime.Now)", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("telemetryHash", body, StringComparison.Ordinal);
+
+        // Persistent telemetry TextBlock slots updated in place without clearing _activeSubBox
+        Assert.DoesNotContain("_activeSubBox.Children.Clear()", dashSrc, StringComparison.Ordinal);
+        Assert.Contains("_activeSubContent.Children.Clear()", body, StringComparison.Ordinal);
+        Assert.Contains("SubtleTextBrush()", body, StringComparison.Ordinal);
+        Assert.Contains("SetText(_smartTelemetryText,", body, StringComparison.Ordinal);
+        Assert.Contains("SetVis(_smartTelemetryText,", body, StringComparison.Ordinal);
+        Assert.Contains("SetToolTipIfChanged(_smartTelemetryText,", body, StringComparison.Ordinal);
+        Assert.Contains("SetText(_haloTelemetryText,", body, StringComparison.Ordinal);
+        Assert.Contains("SetVis(_haloTelemetryText,", body, StringComparison.Ordinal);
+        Assert.Contains("SetToolTipIfChanged(_haloTelemetryText,", body, StringComparison.Ordinal);
+    }
 }

@@ -6546,6 +6546,205 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             postRaceSnap.EnabledCustomRuleSets.Single(c => c.Id == "lines-a").Rules);
     }
 
+    [Fact]
+    public void AppStore_GetActiveProfileSummary_ReturnsAccurateCountsAndIsolatedMetadataAcrossStates()
+    {
+        var store = new AppStore(_tempDir);
+
+        // 1. Empty store
+        var emptySummary = store.GetActiveProfileSummary(null);
+        Assert.Null(emptySummary.ActiveSubscription);
+        Assert.Equal(0, emptySummary.SubscriptionCount);
+        Assert.Equal(0, emptySummary.EnabledCustomNodeCount);
+        Assert.Equal(emptySummary, store.GetActiveProfileSummary(AppConstants.CustomOnlyProfileId));
+        Assert.Equal(emptySummary, store.GetActiveProfileSummary("missing-id"));
+
+        // 2. Local-only custom nodes (mix of enabled and disabled)
+        var verBeforeCustom = (store.StoreMutationVersion, store.CustomNodesVersion);
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-1",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Local 1", Type = "ss", Server = "1.1.1.1", Port = 8388, Cipher = "aes-256-gcm", Password = "pw1" }
+        });
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-2",
+            Enabled = false,
+            Node = new ProxyNode { Name = "Local 2", Type = "ss", Server = "1.1.1.2", Port = 8388, Cipher = "aes-256-gcm", Password = "pw2" }
+        });
+        store.SaveCustomNode(new CustomNodeRecord
+        {
+            Id = "cn-3",
+            Enabled = true,
+            Node = new ProxyNode { Name = "Local 3", Type = "trojan", Server = "1.1.1.3", Port = 443, Password = "pw3" }
+        });
+        Assert.True(store.StoreMutationVersion > verBeforeCustom.StoreMutationVersion);
+        Assert.True(store.CustomNodesVersion > verBeforeCustom.CustomNodesVersion);
+
+        var localOnly = store.GetActiveProfileSummary(AppConstants.CustomOnlyProfileId);
+        Assert.Null(localOnly.ActiveSubscription);
+        Assert.Equal(0, localOnly.SubscriptionCount);
+        Assert.Equal(2, localOnly.EnabledCustomNodeCount);
+
+        // 3. Active subscription alongside inactive subscriptions and custom nodes
+        var verBeforeSub = store.StoreMutationVersion;
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-a",
+            Name = "Alpha Profile",
+            Url = "https://example.com/a",
+            Format = "links",
+            UserInfo = new SubscriptionUserInfo { Upload = 100, Download = 200, Total = 1000, Expire = 1_900_000_000 },
+            Nodes =
+            [
+                new ProxyNode { Name = "A1", Type = "ss", Server = "a1.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "p1" },
+                new ProxyNode { Name = "A2", Type = "ss", Server = "a2.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = "p2" }
+            ],
+            Raw = "raw-a"
+        });
+        store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-b",
+            Name = "Beta Profile",
+            Url = "https://example.com/b",
+            Format = "links",
+            Nodes = [new ProxyNode { Name = "B1", Type = "trojan", Server = "b1.example.com", Port = 443, Password = "pb" }],
+            Raw = "raw-b"
+        });
+        Assert.True(store.StoreMutationVersion > verBeforeSub);
+
+        var activeSummary = store.GetActiveProfileSummary("sub-a");
+        Assert.NotNull(activeSummary.ActiveSubscription);
+        Assert.Equal("sub-a", activeSummary.ActiveSubscription!.Id);
+        Assert.Equal("Alpha Profile", activeSummary.ActiveSubscription.Name);
+        Assert.Equal(2, activeSummary.ActiveSubscription.NodeCount);
+        Assert.Equal(100, activeSummary.ActiveSubscription.UserInfo?.Upload);
+        Assert.Equal(200, activeSummary.ActiveSubscription.UserInfo?.Download);
+        Assert.Equal(1000, activeSummary.ActiveSubscription.UserInfo?.Total);
+        Assert.Equal(1_900_000_000, activeSummary.ActiveSubscription.UserInfo?.Expire);
+        Assert.Equal(2, activeSummary.SubscriptionCount);
+        Assert.Equal(2, activeSummary.EnabledCustomNodeCount);
+
+        // Returned metadata copy must be isolated from internal store state
+        activeSummary.ActiveSubscription.Name = "Mutated";
+        activeSummary.ActiveSubscription.UserInfo!.Upload = 999_999;
+        var reread = store.GetActiveProfileSummary("sub-a");
+        Assert.Equal("Alpha Profile", reread.ActiveSubscription!.Name);
+        Assert.Equal(100, reread.ActiveSubscription.UserInfo!.Upload);
+
+        // Custom-only or missing ID returns null active subscription but accurate totals
+        var customOnlyWithSubs = store.GetActiveProfileSummary(AppConstants.CustomOnlyProfileId);
+        Assert.Null(customOnlyWithSubs.ActiveSubscription);
+        Assert.Equal(2, customOnlyWithSubs.SubscriptionCount);
+        Assert.Equal(2, customOnlyWithSubs.EnabledCustomNodeCount);
+
+        var unknownId = store.GetActiveProfileSummary("does-not-exist");
+        Assert.Null(unknownId.ActiveSubscription);
+        Assert.Equal(2, unknownId.SubscriptionCount);
+        Assert.Equal(2, unknownId.EnabledCustomNodeCount);
+    }
+
+    [Fact]
+    public void AppStore_GetActiveProfileSummary_AllocatesSignificantlyLessThanFullListing()
+    {
+        var store = new AppStore(_tempDir);
+        for (var i = 0; i < 20; i++)
+        {
+            store.SaveSubscription(new HydratedSubscription
+            {
+                Id = $"sub-{i:00}",
+                Name = $"Subscription {i:00}",
+                Url = $"https://example.com/sub-{i:00}",
+                Format = "links",
+                UserInfo = new SubscriptionUserInfo { Upload = 1024L * i, Download = 2048L * i, Total = 1024L * 1024L * 100 },
+                Nodes = [new ProxyNode { Name = $"Node-{i}", Type = "ss", Server = $"s{i}.example.com", Port = 8388, Cipher = "aes-256-gcm", Password = $"pw-{i}" }],
+                Raw = $"raw-{i}"
+            });
+        }
+        var rawProxy = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>("""{"name":"n","type":"vless","server":"1.1.1.1","port":443,"tls":true,"network":"ws"}""")!;
+        for (var i = 0; i < 60; i++)
+        {
+            store.SaveCustomNode(new CustomNodeRecord
+            {
+                Id = $"cn-{i:000}",
+                Enabled = i % 3 != 0,
+                Node = new ProxyNode
+                {
+                    Name = $"Custom-{i:000}",
+                    Type = "vless",
+                    Server = $"cn{i}.example.com",
+                    Port = 443,
+                    Uuid = "00000000-0000-0000-0000-000000000001",
+                    Tls = true,
+                    Alpn = ["h2", "http/1.1"],
+                    WsOpts = new WsOptions { Path = "/ws", Headers = new Dictionary<string, string>(StringComparer.Ordinal) { ["Host"] = $"cn{i}.example.com" } },
+                    RawProxy = new Dictionary<string, JsonElement>(rawProxy, StringComparer.Ordinal)
+                }
+            });
+        }
+
+        // Warmup
+        _ = store.GetActiveProfileSummary("sub-10");
+        _ = store.GetActiveProfileSummary(AppConstants.CustomOnlyProfileId);
+        _ = store.ListSubscriptions();
+        _ = store.ListCustomNodes();
+
+        const int iterations = 40;
+
+        var beforeFull = GC.GetAllocatedBytesForCurrentThread();
+        var fullActiveHits = 0;
+        var fullEnabledSum = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            var subs = store.ListSubscriptions();
+            var active = subs.FirstOrDefault(static s => s.Id == "sub-10");
+            var enabled = store.ListCustomNodes().Count(static c => c.Enabled);
+            if (active != null) fullActiveHits++;
+            fullEnabledSum += enabled;
+        }
+        var fullBytes = GC.GetAllocatedBytesForCurrentThread() - beforeFull;
+        Assert.Equal(iterations, fullActiveHits);
+        Assert.Equal(iterations * 40, fullEnabledSum);
+
+        var beforeSummary = GC.GetAllocatedBytesForCurrentThread();
+        var summaryActiveHits = 0;
+        var summarySubSum = 0;
+        var summaryEnabledSum = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            var summary = store.GetActiveProfileSummary("sub-10");
+            if (summary.ActiveSubscription != null) summaryActiveHits++;
+            summarySubSum += summary.SubscriptionCount;
+            summaryEnabledSum += summary.EnabledCustomNodeCount;
+        }
+        var summaryBytes = GC.GetAllocatedBytesForCurrentThread() - beforeSummary;
+        Assert.Equal(iterations, summaryActiveHits);
+        Assert.Equal(iterations * 20, summarySubSum);
+        Assert.Equal(iterations * 40, summaryEnabledSum);
+
+        var beforeLocalOnly = GC.GetAllocatedBytesForCurrentThread();
+        var localOnlyNullHits = 0;
+        var localOnlySubSum = 0;
+        var localOnlyEnabledSum = 0;
+        for (var i = 0; i < iterations; i++)
+        {
+            var summary = store.GetActiveProfileSummary(AppConstants.CustomOnlyProfileId);
+            if (summary.ActiveSubscription == null) localOnlyNullHits++;
+            localOnlySubSum += summary.SubscriptionCount;
+            localOnlyEnabledSum += summary.EnabledCustomNodeCount;
+        }
+        var localOnlyBytes = GC.GetAllocatedBytesForCurrentThread() - beforeLocalOnly;
+        Assert.Equal(iterations, localOnlyNullHits);
+        Assert.Equal(iterations * 20, localOnlySubSum);
+        Assert.Equal(iterations * 40, localOnlyEnabledSum);
+
+        _output.WriteLine($"FullList={fullBytes}B ({fullBytes / iterations}B/iter), SummaryActive={summaryBytes}B ({summaryBytes / iterations}B/iter), SummaryLocalOnly={localOnlyBytes}B ({localOnlyBytes / iterations}B/iter)");
+
+        Assert.True(summaryBytes * 50 < fullBytes, $"Expected GetActiveProfileSummary ({summaryBytes}B) to allocate <2% of ListSubscriptions+ListCustomNodes ({fullBytes}B).");
+        Assert.Equal(0, localOnlyBytes);
+    }
+
     public void Dispose()
     {
         try

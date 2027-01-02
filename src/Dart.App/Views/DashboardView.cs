@@ -5,6 +5,7 @@ using Dart.Core.Models;
 using Dart.Core.Parsers;
 using Dart.Core.Runtime;
 using Dart.Core.Smart;
+using Dart.Core.Storage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -44,7 +45,9 @@ public sealed partial class DashboardView : ShellPageBase {
         _upSpeedVal = Txt("↑ 0 B/s", 15, bold: true, ellipsis: true), _upTotalText = Txt(size: 11, subtle: true, ellipsis: true),
         _setupStep1Desc = Txt(size: 12, subtle: true, wrap: true),
         _setupInstallStatus = Txt(size: 11.5, subtle: true, wrap: true),
-        _setupStep2ReadyDesc = Txt(size: 12, subtle: true, wrap: true);
+        _setupStep2ReadyDesc = Txt(size: 12, subtle: true, wrap: true),
+        _smartTelemetryText = Txt(size: 11.5, subtle: true, ellipsis: true),
+        _haloTelemetryText = Txt(size: 11.5, subtle: true, ellipsis: true);
     private readonly BadgeSlot _heroStateBadge = new(), _coreUpdateBadge = new(), _peakBadge = new(),
         _setupStep1Badge = new(), _setupStep2Badge = new(),
         _kpiQualityBadge = new() { Margin = new(0, 2, 0, 0), HorizontalAlignment = HAlign.Left };
@@ -66,7 +69,7 @@ public sealed partial class DashboardView : ShellPageBase {
     private readonly Grid _controlsRow = new() { ColumnSpacing = 8, RowSpacing = 8 },
         _tier2Grid = new() { ColumnSpacing = 10, RowSpacing = 10 }, _tier3Grid = new() { ColumnSpacing = 10, RowSpacing = 10 };
     private readonly StackPanel _rootStack = new() { Spacing = 10 }, _activeSubBox = new() { Spacing = 6 },
-        _eventsList = new() { Spacing = 6 };
+        _activeSubContent = new() { Spacing = 6 }, _eventsList = new() { Spacing = 6 };
     private readonly TrafficChartControl _chart = new(60) { Height = 104 };
     private Button _coreUpdateBtn = null!, _heroPingBtn = null!, _masterPowerBtn = null!,
         _setupInstallBtn = null!, _setupAddLocalBtn = null!, _setupImportBtn = null!;
@@ -87,7 +90,10 @@ public sealed partial class DashboardView : ShellPageBase {
     private Border[] _tierPanels = [];
     private bool _isCompactWidth, _narrowHero, _suppressSwitchEvents, _hasInitialSyncRender,
         _isSetupInstalling, _isSetupImporting, _isSetupDropping, _setupCompact, _setupCoreInstalled;
-    private int _controlsLayoutTier = -1, _maxEventRows = 4, _lastActiveSubHash, _lastEventsHash;
+    private int _controlsLayoutTier = -1, _maxEventRows = 4, _lastActiveSubHash, _lastActiveSubThemeKey = -1, _lastEventsHash;
+    private bool _hasActiveProfileSummaryCache;
+    private (long StoreEpoch, long StoreMutationVersion, long CustomNodesVersion, string? ActiveProfileId) _activeProfileSummaryCacheKey;
+    private ActiveProfileSummary _cachedActiveProfileSummary;
     private double _lastHeroH, _lastSeriesH, _lastTier3H;
     private string _lastStaticStringsKey = "", _lastSessionKey = "", _lastCoreUpdateTip = "";
     private string? _lastResolvedNode, _recoveryRetryTxId;
@@ -247,6 +253,9 @@ public sealed partial class DashboardView : ShellPageBase {
         static Border KpiBox(UIElement lbl, UIElement val) => MakeSubPanel(VStack(2, lbl, val), new(9, 6, 9, 6));
         _kpiQualityBox = KpiBox(LocTxt("dash.netQuality"), _kpiQualityBadge);
         _kpiQualityBox.MinWidth = 88;
+        _smartTelemetryText.Visibility = Collapsed;
+        _haloTelemetryText.Visibility = Collapsed;
+        AddTo(_activeSubBox, _activeSubContent, _smartTelemetryText, _haloTelemetryText);
         var rightT2 = MakePanel(VStack(8,
             Cols("1*,Auto", 0, LocTxt("profile.active", header: true),
                 LocLink("subs", "profile.manage")),
@@ -973,77 +982,93 @@ public sealed partial class DashboardView : ShellPageBase {
     }
 
     private void RenderActiveSubSummary(CoreRuntimeStatus st, bool en) {
-        var subs = Ctrl.Store.ListSubscriptions();
-        var activeSub = !string.IsNullOrEmpty(st.ActiveProfileId) && st.ActiveProfileId != AppConstants.CustomOnlyProfileId
-            ? subs.FirstOrDefault(s => s.Id == st.ActiveProfileId) : null;
-        var customCount = Ctrl.Store.ListCustomNodes().Count(static n => n.Enabled);
+        var store = Ctrl.Store;
+        var summaryKey = (store.StoreEpoch, store.StoreMutationVersion, store.CustomNodesVersion, st.ActiveProfileId);
+        if (!_hasActiveProfileSummaryCache || summaryKey != _activeProfileSummaryCacheKey) {
+            _cachedActiveProfileSummary = store.GetActiveProfileSummary(st.ActiveProfileId);
+            _activeProfileSummaryCacheKey = summaryKey;
+            _hasActiveProfileSummaryCache = true;
+        }
+        var (activeSub, subCount, customCount) = _cachedActiveProfileSummary;
         long subUsed = (activeSub?.UserInfo?.Upload ?? 0) + (activeSub?.UserInfo?.Download ?? 0), subTotal = activeSub?.UserInfo?.Total ?? 0;
+        var themeKey = ThemeKey;
+        if (themeKey != _lastActiveSubThemeKey) {
+            _lastActiveSubThemeKey = themeKey;
+            _smartTelemetryText.Foreground = _haloTelemetryText.Foreground = SubtleTextBrush();
+        }
+        var localDay = DateOnly.FromDateTime(DateTime.Now);
+        var hash = HashCode.Combine(HashCode.Combine(en, themeKey, localDay, customCount, subCount, activeSub?.Id),
+            activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt);
+        if (hash != _lastActiveSubHash || _activeSubContent.Children.Count == 0) {
+            _lastActiveSubHash = hash;
+            _activeSubContent.Children.Clear();
+            var lang = en ? "en" : "zh";
+            if (activeSub == null && customCount > 0) {
+                AddTo(_activeSubContent, Cols("*,Auto", 8, Txt(I18n.T("profile.localOnly", lang), 14, semi: true, ellipsis: true),
+                    MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
+                    Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
+            } else if (activeSub == null) {
+                _activeSubContent.Children.Add(MakeEmptyActionPanel(null,
+                    subCount > 0
+                        ? (en ? "No active profile. Enable a profile or add local nodes in Profiles."
+                              : "当前未启用配置，请前往「配置与订阅」启用订阅或添加本地节点。")
+                        : (en ? "No profiles configured yet. Add local nodes or import a subscription in Profiles."
+                              : "尚未添加配置，请前往「配置与订阅」添加本地节点或导入远程订阅。"),
+                    I18n.T("profile.manage", lang), () => Shell.NavigateToTab("subs"), framed: false));
+            } else {
+                _activeSubContent.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),
+                    HStack(6, MakeBadge(en ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent"),
+                        customCount > 0 ? MakeBadge(en ? $"+{customCount} local" : $"+{customCount} 本地", "indigo") : null)));
+                var pct = subTotal > 0 ? Clamp((double)subUsed / subTotal, 0, 1) * 100.0 : 0.0;
+                var (daysLeft, _, _, track) = BuildQuotaAndExpiryElements(activeSub.UserInfo,
+                    en ? $"Subscription data usage {pct:0}%" : $"订阅流量已用 {pct:0}%");
+                var exp = daysLeft is { } d ? (d < 0 ? (en ? " · Expired" : " · 已过期") : (en ? $" · {d}d left" : $" · 剩余 {d} 天")) : "";
+                var synced = FormatUnixLocal(activeSub.UpdatedAt, "MM-dd HH:mm");
+                var detail = track != null ? $"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){exp}"
+                    : (en ? $"Last synced: {synced}" : $"上次更新：{synced}") + exp;
+                var detailTb = Txt(detail, 12, subtle: true, ellipsis: true);
+                SetToolTipIfChanged(detailTb, detail);
+                AddTo(_activeSubContent, track, detailTb);
+            }
+        }
+        var showTelemetry = activeSub != null || customCount > 0;
         var si = st.Running ? _smartInspect : null;
         var hh = st.Running ? _haloHealth : null;
         var hp = st.Running ? _haloPerf : null;
-        var lastDecSeq = SmartSelectionEngine.GetLatestDecision(si?.Decisions)?.Sequence ?? 0L;
-        var telemetryHash = HashCode.Combine(st.Running, si?.Mode, si?.Preferred, si?.Buckets.Count ?? 0, lastDecSeq,
-            hh?.Status, hh != null ? hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions : 0L,
-            hp?.QuicZeroRttAccepted ?? 0L);
-        var hash = HashCode.Combine(HashCode.Combine(en, ThemeKey, Ctrl.Store.CustomNodesVersion, customCount, subs.Count, activeSub?.Id),
-            activeSub?.Name, activeSub?.NodeCount, subUsed, subTotal, activeSub?.UserInfo?.Expire, activeSub?.UpdatedAt, telemetryHash);
-        if (hash == _lastActiveSubHash && _activeSubBox.Children.Count > 0) return;
-        _lastActiveSubHash = hash; _activeSubBox.Children.Clear();
-        var lang = en ? "en" : "zh";
-        if (activeSub == null && customCount > 0) {
-            AddTo(_activeSubBox, Cols("*,Auto", 8, Txt(I18n.T("profile.localOnly", lang), 14, semi: true, ellipsis: true),
-                MakeBadge(en ? $"{customCount} nodes" : $"{customCount} 节点", "indigo")),
-                Txt(en ? "Running with local nodes" : "当前使用本地节点运行", 12, subtle: true, wrap: true));
-            AppendKernelTelemetrySummary(si, hh, hp, en);
-            return;
-        }
-        if (activeSub == null) {
-            _activeSubBox.Children.Add(MakeEmptyActionPanel(null,
-                subs.Count > 0
-                    ? (en ? "No active profile. Enable a profile or add local nodes in Profiles."
-                          : "当前未启用配置，请前往「配置与订阅」启用订阅或添加本地节点。")
-                    : (en ? "No profiles configured yet. Add local nodes or import a subscription in Profiles."
-                          : "尚未添加配置，请前往「配置与订阅」添加本地节点或导入远程订阅。"),
-                I18n.T("profile.manage", lang), () => Shell.NavigateToTab("subs"), framed: false));
-            return;
-        }
-        _activeSubBox.Children.Add(Cols("*,Auto", 8, Txt(activeSub.Name, 14, semi: true, ellipsis: true),
-            HStack(6, MakeBadge(en ? $"{activeSub.NodeCount} nodes" : $"{activeSub.NodeCount} 节点", "accent"),
-                customCount > 0 ? MakeBadge(en ? $"+{customCount} local" : $"+{customCount} 本地", "indigo") : null)));
-        var pct = subTotal > 0 ? Clamp((double)subUsed / subTotal, 0, 1) * 100.0 : 0.0;
-        var (daysLeft, _, _, track) = BuildQuotaAndExpiryElements(activeSub.UserInfo,
-            en ? $"Subscription data usage {pct:0}%" : $"订阅流量已用 {pct:0}%");
-        var exp = daysLeft is { } d ? (d < 0 ? (en ? " · Expired" : " · 已过期") : (en ? $" · {d}d left" : $" · 剩余 {d} 天")) : "";
-        var synced = FormatUnixLocal(activeSub.UpdatedAt, "MM-dd HH:mm");
-        var detail = track != null ? $"{I18n.FormatBytes(subUsed)} / {I18n.FormatBytes(subTotal)} ({pct:0}%){exp}"
-            : (en ? $"Last synced: {synced}" : $"上次更新：{synced}") + exp;
-        var detailTb = Txt(detail, 12, subtle: true, ellipsis: true);
-        SetToolTipIfChanged(detailTb, detail);
-        AddTo(_activeSubBox, track, detailTb);
-        AppendKernelTelemetrySummary(si, hh, hp, en);
+        UpdateKernelTelemetrySummary(showTelemetry, si, hh, hp, en);
     }
-    private void AppendKernelTelemetrySummary(SmartInspectResponse? si, HaloHealthResponse? hh, HaloPerformanceResponse? hp, bool en) {
-        var smartLine = SmartSelectionEngine.FormatDashboardSmartSummary(si, en);
-        if (!string.IsNullOrEmpty(smartLine)) {
-            var tb = Txt(smartLine, 11.5, subtle: true, ellipsis: true);
-            SetToolTipIfChanged(tb, smartLine);
-            _activeSubBox.Children.Add(tb);
+    private void UpdateKernelTelemetrySummary(bool showTelemetry, SmartInspectResponse? si, HaloHealthResponse? hh, HaloPerformanceResponse? hp, bool en) {
+        var smartLine = showTelemetry ? SmartSelectionEngine.FormatDashboardSmartSummary(si, en) : null;
+        var hasSmart = !string.IsNullOrEmpty(smartLine);
+        if (hasSmart) {
+            SetText(_smartTelemetryText, smartLine!);
+            SetToolTipIfChanged(_smartTelemetryText, smartLine);
+        } else {
+            SetToolTipIfChanged(_smartTelemetryText, null);
         }
-        if (hh != null && (hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions > 0
+        SetVis(_smartTelemetryText, hasSmart);
+
+        string? haloLine = null;
+        if (showTelemetry && hh != null && (hh.ActiveQuicStreams + hh.ActiveH2Streams + hh.ActiveUdpSessions > 0
             || (hp?.QuicZeroRttAccepted ?? 0) > 0 || hh.UdpQueueDrops > 0 || !EqI(hh.Status, "ok"))) {
             var p50 = hp?.QuicDial is { EffectiveCount: > 0 } qd ? qd.P50Ms
                 : hp?.H2Dial is { EffectiveCount: > 0 } h2d ? h2d.P50Ms
                 : hp?.TcpSpliceDial is { EffectiveCount: > 0 } td ? td.P50Ms : 0.0;
             var zeroRtt = hp?.QuicZeroRttAccepted ?? 0;
-            var haloLine = $"Halo {hh.Status.ToUpperInvariant()} · QUIC {hh.ActiveQuicStreams}"
+            haloLine = $"Halo {hh.Status.ToUpperInvariant()} · QUIC {hh.ActiveQuicStreams}"
                 + $" / H2 {hh.ActiveH2Streams} / UDP {hh.ActiveUdpSessions}"
                 + (zeroRtt > 0 ? $" · 0-RTT {zeroRtt}" : "")
                 + (p50 > 0 ? $" · p50 {p50:0}ms" : "")
                 + (hh.UdpQueueDrops > 0 ? $" · drops {hh.UdpQueueDrops}" : "");
-            var tb = Txt(haloLine, 11.5, subtle: true, ellipsis: true);
-            SetToolTipIfChanged(tb, haloLine);
-            _activeSubBox.Children.Add(tb);
         }
+        var hasHalo = !string.IsNullOrEmpty(haloLine);
+        if (hasHalo) {
+            SetText(_haloTelemetryText, haloLine!);
+            SetToolTipIfChanged(_haloTelemetryText, haloLine);
+        } else {
+            SetToolTipIfChanged(_haloTelemetryText, null);
+        }
+        SetVis(_haloTelemetryText, hasHalo);
     }
     private void RenderEventsList(string lang) {
         var (allLogs, events) = (Ctrl.Core.GetRecentLogs(), new List<LogEntry>(_maxEventRows));

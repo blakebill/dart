@@ -29,7 +29,7 @@ public static class I18n {
         "subs.openPage|打开提供商主页|Open Provider Page;" +
         "subs.rollback|恢复上一版本|Restore Previous;subs.delete|删除|Remove;subs.viaProxy|通过代理更新|Update via proxy;" +
         "nodes.searchPlaceholder|搜索节点...|Search nodes...;nodes.test|测速|Test;nodes.timeout|超时|Timeout;" +
-        "nodes.allRegions|全部地区|All regions;nodes.forcePin|强制覆盖当前策略组|Force override active group;" +
+        "nodes.forcePin|强制覆盖当前策略组|Force override active group;" +
         "nodes.clearPin|取消强制覆盖|Clear force override;" +
         "conns.searchPlaceholder|搜索域名、IP、规则或节点...|Search host, IP, rule, or node...;" +
         "conns.closeMatches|断开匹配连接|Close Matches;conns.closeAll|断开全部|Close All;conns.reset|重置|Reset;" +
@@ -40,8 +40,8 @@ public static class I18n {
         "tools.groupDiag|常用诊断|Quick Diagnostics;tools.groupConfig|配置维护|Config Maintenance;" +
         "tools.groupSys|系统工具|System Tools;tools.diag|一键网络诊断|Network Diagnostics;" +
         "tools.route|路由检查器|Route Inspector;tools.dns|DNS 对比|DNS Comparison;tools.config|配置检查器|Config Checker;" +
-        "tools.mainConfig|主配置编辑器|Main Config Editor;tools.backup|备份与恢复|Backup & Restore;" +
-        "tools.bundle|导出诊断包|Diagnostic Bundle;tools.port|端口检查|Port Inspector;tools.geodata|GeoData 规则库|GeoData & Index;" +
+        "tools.backup|备份与恢复|Backup & Restore;" +
+        "tools.bundle|导出诊断包|Diagnostic Bundle;tools.port|端口检查|Port Inspector;" +
         "tools.uwp|UWP 回环豁免|UWP Loopback;tools.mcp|CLI 与 MCP 接入|CLI & MCP;" +
         "logs.all|全部|All;logs.debug|调试|Debug;logs.info|信息|Info;" +
         "logs.warn|警告|Warning;logs.error|错误|Error;logs.autoScroll|自动滚动|Auto-scroll;logs.clear|清空|Clear;" +

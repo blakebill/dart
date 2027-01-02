@@ -1098,20 +1098,6 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Equal("Balanced", SmartSelectionEngine.FormatModeLabel("balanced", isEn: true));
         Assert.Equal("均衡选路", SmartSelectionEngine.FormatModeLabel(null, isEn: false));
         Assert.Equal("Balanced", SmartSelectionEngine.FormatModeLabel("unknown", isEn: true));
-
-        (string Key, string ExpectedZh, string ExpectedEn)[] requiredI18n =
-        [
-            ("tools.mainConfig", "主配置编辑器", "Main Config Editor"),
-        ];
-        foreach (var (key, expectedZh, expectedEn) in requiredI18n)
-        {
-            var zh = I18n.T(key, "zh");
-            var en = I18n.T(key, "en");
-            Assert.NotEqual(key, zh);
-            Assert.NotEqual(key, en);
-            Assert.Equal(expectedZh, zh);
-            Assert.Equal(expectedEn, en);
-        }
     }
 
     [Fact]
@@ -1698,7 +1684,7 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.Equal(expectedNull.ToToken(), afterResetManifest.Manifest!.ToToken());
 
         var summary = ctrl.Backups.SelectBackupFile(backupPath);
-        ctrl.Backups.RestoreSelectedBackup(summary.Token);
+        ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(summary.Token));
         var afterRestoreManifest = BackupManifestVerifier.ComputeFromStore(ctrl.Store);
         Assert.True(afterRestoreManifest.PayloadFilesHealthy, afterRestoreManifest.FilesFailureDetail);
         Assert.Equal(expectedWithMain.ToToken(), afterRestoreManifest.Manifest!.ToToken());

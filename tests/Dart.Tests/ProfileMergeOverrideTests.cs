@@ -323,23 +323,37 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
     [InlineData("prepend-rules:\n  - [unclosed")]
     public void ValidateProfileMergeYaml_RejectsSecurityViolationsAndSyntaxErrors(string invalidYaml)
     {
-        Assert.Throws<InvalidDataException>(() => CoreConfigBuilder.ValidateProfileMergeYaml(invalidYaml, isEn: true));
+        Assert.Throws<InvalidDataException>(() => CoreConfigBuilder.ParseAndValidateProfileMergeYaml(invalidYaml, isEn: true));
     }
 
     [Fact]
     public void ValidateProfileMergeYaml_Enforces512KbLimit_AndAllowsLoopbackAndCommentTemplates()
     {
         var oversized = "hosts:\n  a.test: " + new string('x', CoreConfigBuilder.MaxMainConfigYamlChars + 10);
-        Assert.Throws<InvalidDataException>(() => CoreConfigBuilder.ValidateProfileMergeYaml(oversized, isEn: true));
+        Assert.Throws<InvalidDataException>(() => CoreConfigBuilder.ParseAndValidateProfileMergeYaml(oversized, isEn: true));
 
-        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("external-controller: 127.0.0.1:9090", isEn: true));
-        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("external-controller: localhost:9090", isEn: true));
-        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("external-controller: '[::1]:9090'", isEn: true));
+        foreach (var loopbackYaml in new[]
+        {
+            "external-controller: 127.0.0.1:9090",
+            "external-controller: localhost:9090",
+            "external-controller: '[::1]:9090'"
+        })
+        {
+            var (normalized, doc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml(loopbackYaml, isEn: true);
+            using (doc) Assert.NotNull(normalized);
+        }
 
         // Templates are comment-only and normalize to null (no override)
-        Assert.Null(CoreConfigBuilder.ValidateProfileMergeYaml(CoreConfigBuilder.BuildProfileOverrideTemplate(true, false), true));
-        Assert.Null(CoreConfigBuilder.ValidateProfileMergeYaml(CoreConfigBuilder.BuildProfileOverrideTemplate(false, true), false));
-        Assert.Null(CoreConfigBuilder.ValidateProfileMergeYaml("   \n# comment only\n", true));
+        foreach (var (emptyYaml, isEn) in new[]
+        {
+            (CoreConfigBuilder.BuildProfileOverrideTemplate(true, false), true),
+            (CoreConfigBuilder.BuildProfileOverrideTemplate(false, true), false),
+            ("   \n# comment only\n", true)
+        })
+        {
+            var (normalized, doc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml(emptyYaml, isEn);
+            using (doc) Assert.Null(normalized);
+        }
     }
 
     [Fact]
@@ -1040,11 +1054,11 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
         Assert.Equal(expectedZh, mainZh.Message);
 
         var overrideEn = Assert.Throws<InvalidDataException>(() =>
-            CoreConfigBuilder.ValidateProfileMergeYaml(invalidYaml, isEn: true));
+            CoreConfigBuilder.ParseAndValidateProfileMergeYaml(invalidYaml, isEn: true));
         Assert.Equal(expectedEn, overrideEn.Message);
 
         var overrideZh = Assert.Throws<InvalidDataException>(() =>
-            CoreConfigBuilder.ValidateProfileMergeYaml(invalidYaml, isEn: false));
+            CoreConfigBuilder.ParseAndValidateProfileMergeYaml(invalidYaml, isEn: false));
         Assert.Equal(expectedZh, overrideZh.Message);
     }
 
@@ -1061,11 +1075,11 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
         Assert.Equal("主配置文件不允许使用受限配置项 “external-ui”。", mainProhibitedZh.Message);
 
         var overrideProhibitedEn = Assert.Throws<InvalidDataException>(() =>
-            CoreConfigBuilder.ValidateProfileMergeYaml("external-ui: ./ui", isEn: true));
+            CoreConfigBuilder.ParseAndValidateProfileMergeYaml("external-ui: ./ui", isEn: true));
         Assert.Equal("Prohibited configuration key 'external-ui' is not allowed in override YAML.", overrideProhibitedEn.Message);
 
         var overrideProhibitedZh = Assert.Throws<InvalidDataException>(() =>
-            CoreConfigBuilder.ValidateProfileMergeYaml("external-ui: ./ui", isEn: false));
+            CoreConfigBuilder.ParseAndValidateProfileMergeYaml("external-ui: ./ui", isEn: false));
         Assert.Equal("覆写配置不允许使用受限配置项 “external-ui”。", overrideProhibitedZh.Message);
 
         // Main config rejects non-mapping profile section in both languages; override does not enforce profile mapping
@@ -1077,7 +1091,8 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
             CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("profile: not-a-map", new AppSettings(), isEn: false));
         Assert.Equal("profile 必须是 YAML 键值映射。", mainProfileZh.Message);
 
-        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("profile: not-a-map", isEn: true));
+        var (profileNorm, profileDoc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml("profile: not-a-map", isEn: true);
+        using (profileDoc) Assert.NotNull(profileNorm);
 
         // Main config rejects managed sections; override allows them
         var mainManagedEn = Assert.Throws<InvalidDataException>(() =>
@@ -1090,7 +1105,8 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
             CoreConfigBuilder.ValidateAndApplyMainConfigToSettings("proxies: []", new AppSettings(), isEn: false));
         Assert.Equal("配置段「proxies」由 Dart 自动管理，请在「节点管理」或「分流规则」页面维护。", mainManagedZh.Message);
 
-        Assert.NotNull(CoreConfigBuilder.ValidateProfileMergeYaml("proxies: []", isEn: true));
+        var (proxiesNorm, proxiesDoc) = CoreConfigBuilder.ParseAndValidateProfileMergeYaml("proxies: []", isEn: true);
+        using (proxiesDoc) Assert.NotNull(proxiesNorm);
     }
 
     [Fact]

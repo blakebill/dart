@@ -88,7 +88,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal(1, summary.Configs);
         Assert.Equal(1, summary.Nodes);
 
-        backups.RestoreSelectedBackup(summary.Token);
+        backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
         Assert.Single(store.ListSubscriptions());
     }
 
@@ -1680,7 +1680,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Empty(store.ListSubscriptions());
         var summary = backups.SelectBackupFile(normalDest);
         Assert.Equal(1, summary.Configs);
-        backups.RestoreSelectedBackup(summary.Token);
+        backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
         Assert.Single(store.ListSubscriptions());
         Assert.Equal("normal-sub", store.ListSubscriptions()[0].Id);
 
@@ -3828,7 +3828,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
 
             var summary = backups.SelectBackupFile(backupPath);
-            backups.RestoreSelectedBackup(summary.Token);
+            backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
             Assert.Null(store.ActiveSubId);
             Assert.Equal(withLocalNodes ? 1 : 0, store.ListCustomNodes().Count);
 
@@ -3858,7 +3858,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
 
             var summary = backups.SelectBackupFile(backupPath);
-            backups.RestoreSelectedBackup(summary.Token);
+            backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
             Assert.Equal("sub-b", store.ActiveSubId);
             var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
             Assert.True(actualSnap.PayloadFilesHealthy);
@@ -3891,7 +3891,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
             store.CommitProfileActivation("sub-b");
             var summary = backups.SelectBackupFile(backupPath);
-            backups.RestoreSelectedBackup(summary.Token);
+            backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
             Assert.Equal("sub-a", store.ActiveSubId);
             var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
             Assert.True(actualSnap.PayloadFilesHealthy);
@@ -3919,7 +3919,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
                 var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
 
                 var summary = backups.SelectBackupFile(backupPath);
-                backups.RestoreSelectedBackup(summary.Token);
+                backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
                 Assert.Null(store.ActiveSubId);
                 Assert.Empty(store.ListSubscriptions());
                 var actualSnap = BackupManifestVerifier.ComputeFromStore(store);
@@ -3957,7 +3957,7 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             var expectedManifest = BackupManifestVerifier.ComputeExpectedForSnapshot(loadedDoc.Data);
 
             var summary = backups.SelectBackupFile(backupPath);
-            backups.RestoreSelectedBackup(summary.Token);
+            backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
             Assert.Equal(expectedActive, store.ActiveSubId);
 
             var actualSnap = BackupManifestVerifier.ComputeFromStore(store);

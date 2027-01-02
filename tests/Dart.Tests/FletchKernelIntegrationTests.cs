@@ -90,7 +90,7 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.Equal(27895, store.GetSettings().MixedPort);
 
         var summary = backups.SelectBackupFile(backupPath);
-        backups.RestoreSelectedBackup(summary.Token);
+        backups.CommitPreparedRestore(backups.PrepareRestore(summary.Token));
         Assert.Equal(17895, store.GetSettings().MixedPort);
         Assert.Equal("system", store.GetSettings().TunStack);
     }
@@ -1481,8 +1481,8 @@ public sealed class FletchKernelIntegrationTests : IDisposable
         Assert.Equal("US-Hop2", parsed.Nodes.First(n => n.Name == "DE-Hop3").DialerProxy);
 
         // 2. ShareLinkParser dialer-proxy query + AppStore self-reference guard + batch dialer assignment
-        var linkNode = Dart.Core.Parsers.ShareLinkParser.ParseSingleLink(
-            "socks5://u:p@198.51.100.50:1080?dialer-proxy=HK-Transit#Res-Link");
+        Assert.True(Dart.Core.Parsers.ShareLinkParser.TryParseSingleLink(
+            "socks5://u:p@198.51.100.50:1080?dialer-proxy=HK-Transit#Res-Link", out var linkNode, out _));
         Assert.NotNull(linkNode);
         Assert.Equal("HK-Transit", linkNode!.DialerProxy);
         Assert.Throws<ArgumentException>(() => AppStore.ValidateAndNormalizeCustomNode(new CustomNodeRecord

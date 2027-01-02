@@ -169,20 +169,22 @@ public sealed partial class ComprehensiveAuditRegressionTests : IDisposable
         Assert.Single(parsedSub.Nodes);
 
         // 2. Portless Hysteria2 link defaults to 443; legacy full-Base64 SS preserves ?plugin=... with valueless boolean flag
-        var hy2 = ShareLinkParser.ParseSingleLink("\uFEFFhy2://mysecret@hy.example.com?sni=hy.example.com#HY2Default");
+        Assert.True(ShareLinkParser.TryParseSingleLink("\uFEFFhy2://mysecret@hy.example.com?sni=hy.example.com#HY2Default", out var hy2, out _));
         Assert.NotNull(hy2);
         Assert.Equal(443, hy2!.Port);
 
         var legacyBody = Convert.ToBase64String(Encoding.UTF8.GetBytes("aes-256-gcm:pass@ss.example.com:8388"));
-        var legacySs = ShareLinkParser.ParseSingleLink($"ss://{legacyBody}?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls#LegacyPlugin");
+        Assert.True(ShareLinkParser.TryParseSingleLink($"ss://{legacyBody}?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls#LegacyPlugin", out var legacySs, out _));
         Assert.NotNull(legacySs);
         Assert.Equal("v2ray-plugin", legacySs!.Plugin);
         Assert.NotNull(legacySs.PluginOpts);
         Assert.True(legacySs.PluginOpts!.TryGetValue("tls", out var tlsEl) && tlsEl.ValueKind == JsonValueKind.True);
 
         // 3. Shorthand host:port parser must reject bare IPv6 and pure-digit non-dotted hosts
-        Assert.Null(ShareLinkParser.ParseSingleLink("2001:db8::1"));
-        Assert.Null(ShareLinkParser.ParseSingleLink("123456:443"));
+        Assert.False(ShareLinkParser.TryParseSingleLink("2001:db8::1", out var badIpv6, out _));
+        Assert.Null(badIpv6);
+        Assert.False(ShareLinkParser.TryParseSingleLink("123456:443", out var badDigits, out _));
+        Assert.Null(badDigits);
 
         // 4. ClashYamlParser must keep numeric HTTP headers values as JSON strings
         var yamlWithNumericHeader = """

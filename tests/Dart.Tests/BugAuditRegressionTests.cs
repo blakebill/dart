@@ -492,17 +492,17 @@ public sealed class BugAuditRegressionTests : IDisposable
     [Fact]
     public void ShareLinkParser_TrojanIpv6WithoutSni_StripsBracketsAndOmitsInvalidIpSni()
     {
-        var v6NoSni = ShareLinkParser.ParseSingleLink("trojan://mypass@[2001:db8::1]:443#IPv6Node");
+        Assert.True(ShareLinkParser.TryParseSingleLink("trojan://mypass@[2001:db8::1]:443#IPv6Node", out var v6NoSni, out _));
         Assert.NotNull(v6NoSni);
         Assert.Equal("2001:db8::1", v6NoSni!.Server);
         Assert.Null(v6NoSni.Servername);
 
-        var v6WithSni = ShareLinkParser.ParseSingleLink("trojan://mypass@[2001:db8::1]:443?sni=tls.example.com#IPv6Sni");
+        Assert.True(ShareLinkParser.TryParseSingleLink("trojan://mypass@[2001:db8::1]:443?sni=tls.example.com#IPv6Sni", out var v6WithSni, out _));
         Assert.NotNull(v6WithSni);
         Assert.Equal("2001:db8::1", v6WithSni!.Server);
         Assert.Equal("tls.example.com", v6WithSni.Servername);
 
-        var domainDefault = ShareLinkParser.ParseSingleLink("trojan://mypass@edge.example.com:443#DomainNode");
+        Assert.True(ShareLinkParser.TryParseSingleLink("trojan://mypass@edge.example.com:443#DomainNode", out var domainDefault, out _));
         Assert.NotNull(domainDefault);
         Assert.Equal("edge.example.com", domainDefault!.Servername);
     }
@@ -2157,7 +2157,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         var exactSummary = backups.SelectBackupFile(exactBackupPath);
         Assert.Equal(1, exactSummary.Configs);
         Assert.Equal(1, exactSummary.Nodes);
-        backups.RestoreSelectedBackup(exactSummary.Token);
+        backups.CommitPreparedRestore(backups.PrepareRestore(exactSummary.Token));
 
         var restored64m = store.GetSubscription("sub-64m", includeRaw: true);
         Assert.NotNull(restored64m);
@@ -2301,10 +2301,10 @@ public sealed class BugAuditRegressionTests : IDisposable
         // 3b. Modified-after-selection digest mismatch rejected and invalidates token
         var tamperSel = rtBackups.SelectBackupFile(validBackupPath);
         File.WriteAllText(validBackupPath, validBackupText + " ");
-        var tamperEx = Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(tamperSel.Token));
+        var tamperEx = Assert.Throws<InvalidOperationException>(() => rtBackups.CommitPreparedRestore(rtBackups.PrepareRestore(tamperSel.Token)));
         Assert.Contains("changed on disk", tamperEx.Message, StringComparison.OrdinalIgnoreCase);
         File.WriteAllText(validBackupPath, validBackupText);
-        Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(tamperSel.Token));
+        Assert.Throws<InvalidOperationException>(() => rtBackups.CommitPreparedRestore(rtBackups.PrepareRestore(tamperSel.Token)));
 
         // 3c. Corrupt JSON and wrong kind/schemaVersion rejected cleanly
         var corruptJsonPath = Path.Combine(roundTripDir, "corrupt.json");
@@ -2331,7 +2331,7 @@ public sealed class BugAuditRegressionTests : IDisposable
         });
 
         var selRepeat1 = rtBackups.SelectBackupFile(validBackupPath);
-        rtBackups.RestoreSelectedBackup(selRepeat1.Token);
+        rtBackups.CommitPreparedRestore(rtBackups.PrepareRestore(selRepeat1.Token));
         Assert.Equal("dark", rtStore.GetSettings().Theme);
         Assert.Equal("RT-HK", Assert.Single(rtStore.GetSubscription("sub-rt", includeRaw: true)!.Nodes).Name);
         Assert.Equal("ss://rt-raw-v1", rtStore.GetSubscription("sub-rt", includeRaw: true)!.Raw);
@@ -2339,13 +2339,13 @@ public sealed class BugAuditRegressionTests : IDisposable
         Assert.Equal("RT-TEMP", Assert.Single(rtHistory.Load("sub-rt")!.Nodes).Name);
 
         // Single-use token cannot be replayed
-        Assert.Throws<InvalidOperationException>(() => rtBackups.RestoreSelectedBackup(selRepeat1.Token));
+        Assert.Throws<InvalidOperationException>(() => rtBackups.CommitPreparedRestore(rtBackups.PrepareRestore(selRepeat1.Token)));
 
         // Re-selecting the same valid backup file after mutating store restores cleanly a second time
         Assert.True(rtStore.RemoveSubscription("sub-rt"));
         rtStore.UpdateSettings(s => s.Theme = "system");
         var selRepeat2 = rtBackups.SelectBackupFile(validBackupPath);
-        rtBackups.RestoreSelectedBackup(selRepeat2.Token);
+        rtBackups.CommitPreparedRestore(rtBackups.PrepareRestore(selRepeat2.Token));
         Assert.Equal("dark", rtStore.GetSettings().Theme);
         var restoredAgain = rtStore.GetSubscription("sub-rt", includeRaw: true);
         Assert.NotNull(restoredAgain);
@@ -3062,7 +3062,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                         """{"partial":true}""");
                     var sel = ctrl.Backups.SelectBackupFile(backupFile);
                     ctrl.Store.BeforePersistIndexHookForTest = () => Process.GetCurrentProcess().Kill();
-                    ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                    ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(sel.Token));
                     throw new InvalidOperationException("Expected abrupt kill before CommitIndexLocked during backup restore.");
                 }
             case "s2b_backup_committed_recovery_required":
@@ -3082,7 +3082,7 @@ public sealed class BugAuditRegressionTests : IDisposable
                         targetRevision: targetHash,
                         requiresActiveProfile: true);
                     var sel = ctrl.Backups.SelectBackupFile(backupFile);
-                    ctrl.Backups.RestoreSelectedBackup(sel.Token);
+                    ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(sel.Token));
                     ctrl.Transactions.UpdatePhase(tx.TransactionId, "CommittedIndex");
                     ctrl.Transactions.MarkRecoveryRequired(tx.TransactionId, "Post-restore core start failed before kernel verification.");
                     Process.GetCurrentProcess().Kill();
@@ -4398,7 +4398,7 @@ public sealed class BugAuditRegressionTests : IDisposable
 
                 // Put Backup A on disk while journal expects Backup B's bm1 manifest
                 var selA = prep.Backups.SelectBackupFile(backupAPath);
-                prep.Backups.RestoreSelectedBackup(selA.Token);
+                prep.Backups.CommitPreparedRestore(prep.Backups.PrepareRestore(selA.Token));
                 var protectedName = "keep-bm1-mismatch.json";
                 protectedPath = Path.Combine(prep.Store.ProfilesDirectory, protectedName);
                 File.WriteAllText(protectedPath, """{"keep":true}""");
@@ -4425,7 +4425,7 @@ public sealed class BugAuditRegressionTests : IDisposable
             using (var ctrl = new DartController(dir, emptyBin, proxy))
             {
                 var selB = ctrl.Backups.SelectBackupFile(backupBPath);
-                ctrl.Backups.RestoreSelectedBackup(selB.Token);
+                ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(selB.Token));
                 ctrl.AttachMockRunningCoreForTest(mockApi.Port, initTopology: true, markApplied: false);
 
                 using var retryCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));

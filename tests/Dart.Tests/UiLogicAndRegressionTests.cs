@@ -611,34 +611,34 @@ public sealed class UiLogicAndRegressionTests
         Assert.Empty(ReleaseNotesCatalog.GetRecentEntries("1.1.0"));
 
         // 2. Pure decision matrix (including future patch fallback 3.2.9 -> 3.2.3, 3.1.9 -> 3.1.1 & 3.0.9 -> 3.0.0 vs cross-major 2.3.4 -> 3.0.9)
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.1.1", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.2.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.2.1", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.2.2", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.5.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.5.9", "3.5.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.4.9", "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.4.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.3.9", "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.3.9", "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.2.9", "3.2.2", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.2.9", "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.1.9", "3.1.1", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.False(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: true));
-        Assert.True(ReleaseNotesCatalog.ShouldShowWhatsNew("3.0.9", "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, null, hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "1.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "2.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.1.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.1.1", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.1", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.2", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.5.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.5.9", "3.5.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.4.9", "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.4.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.3.9", "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.3.9", "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.2.9", "3.2.2", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.2.9", "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.1.9", "3.1.1", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.0.9", "3.0.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
+        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.0.9", "2.3.4", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
 
         // 3. End-to-end AppStore + DartController lifecycle (fresh install vs upgrade from older version vs acknowledged repeat)
         var tempRoot = Path.Combine(Path.GetTempPath(), $"dart-whatsnew-{Guid.NewGuid():N}");
@@ -1301,7 +1301,7 @@ public sealed class UiLogicAndRegressionTests
             await ctrl.RemoveCustomNodeAsync(imported[0].Id);
             Assert.Equal(3, ctrl.Store.ListCustomNodes().Count);
 
-            ctrl.Backups.RestoreSelectedBackup(summary.Token);
+            ctrl.Backups.CommitPreparedRestore(ctrl.Backups.PrepareRestore(summary.Token));
             var restoredCustom = ctrl.Store.ListCustomNodes();
             Assert.Equal(4, restoredCustom.Count);
             Assert.Contains(restoredCustom, c => c.Node.Name == "US-Home-Edited" && c.Node.Port == 2080);

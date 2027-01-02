@@ -1168,4 +1168,248 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         Assert.True(concSw.ElapsedMilliseconds < seqSw.ElapsedMilliseconds - 60,
             $"Expected overlapped execution (~{simulatedDelayMs}ms) to beat sequential ({seqSw.ElapsedMilliseconds}ms) by >60ms, got {concSw.ElapsedMilliseconds}ms");
     }
+
+    [Fact]
+    public async Task HandleTrafficContextAsync_QueryTrafficContext_ExecutesConnectionsAndDnsConcurrently()
+    {
+        const string connectionsJson = """
+            {
+              "uploadTotal": 1024,
+              "downloadTotal": 2048,
+              "connections": [
+                {
+                  "id": "conn-1",
+                  "upload": 128,
+                  "download": 256,
+                  "chains": ["HK-01", "🚀 Proxy"],
+                  "rule": "DOMAIN-SUFFIX",
+                  "rulePayload": "github.com",
+                  "metadata": {
+                    "network": "tcp",
+                    "host": "api.github.com",
+                    "destinationIP": "140.82.121.6",
+                    "destinationPort": "443",
+                    "process": "git.exe"
+                  }
+                },
+                {
+                  "id": "conn-2",
+                  "upload": 64,
+                  "download": 128,
+                  "chains": ["DIRECT"],
+                  "rule": "MATCH",
+                  "rulePayload": "",
+                  "metadata": {
+                    "network": "udp",
+                    "host": "example.org",
+                    "destinationIP": "93.184.216.34",
+                    "destinationPort": "443",
+                    "process": "browser.exe"
+                  }
+                }
+              ]
+            }
+            """;
+        const string dnsJson = """
+            {
+              "records": [
+                {
+                  "id": 1,
+                  "time": "2026-11-30T16:00:00.000Z",
+                  "domain": "older.github.com",
+                  "qtype": "A",
+                  "source": "fakeip",
+                  "answers": ["198.18.0.1"],
+                  "upstream": "fake-ip",
+                  "latencyMs": 1,
+                  "cached": false
+                },
+                {
+                  "id": 2,
+                  "time": "2026-11-30T16:00:01.000Z",
+                  "domain": "newer.github.com",
+                  "qtype": "A",
+                  "source": "fakeip",
+                  "answers": ["198.18.0.2"],
+                  "upstream": "fake-ip",
+                  "latencyMs": 2,
+                  "cached": true
+                },
+                {
+                  "id": 3,
+                  "time": "2026-11-30T16:00:02.000Z",
+                  "domain": "unrelated.example",
+                  "qtype": "AAAA",
+                  "source": "dns",
+                  "answers": ["2001:db8::1"],
+                  "upstream": "1.1.1.1",
+                  "latencyMs": 15,
+                  "cached": false
+                }
+              ]
+            }
+            """;
+
+        using var barrier = new ConcurrencyBarrierHandler(
+            ["GET /connections", "GET /fletch/dns/records"],
+            customResponder: (req, _) =>
+            {
+                var path = req.RequestUri?.AbsolutePath ?? "";
+                var body = path switch
+                {
+                    "/connections" => connectionsJson,
+                    "/fletch/dns/records" => dnsJson,
+                    _ => "{}"
+                };
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                });
+            });
+        using var ctrl = CreateController("conc-traffic-ctx", barrier, running: true);
+        ctrl.Core.AppendGuiLog("first github log line");
+        ctrl.Core.AppendGuiLog("second github log line");
+
+        var resp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "tc-conc", Method = "query_traffic_context", Params = new() { Query = "github", Limit = 10 } }, default);
+
+        Assert.True(resp.Ok);
+        Assert.True(barrier.BarrierMet);
+        var tc = Assert.IsType<ControlTrafficContextDto>(resp.Data?.TrafficContext);
+        Assert.Equal(2, tc.ActiveConnections);
+        Assert.Equal(1024, tc.UploadTotal);
+        Assert.Equal(2048, tc.DownloadTotal);
+        var conn = Assert.Single(tc.Connections);
+        Assert.Equal("conn-1", conn.Id);
+        Assert.Equal("DOMAIN-SUFFIX · github.com:github.com", conn.Rule);
+        Assert.Equal("HK-01", conn.Outbound);
+        Assert.Equal(2, tc.DnsRecords.Count);
+        Assert.Equal("newer.github.com", tc.DnsRecords[0].Domain);
+        Assert.Equal("older.github.com", tc.DnsRecords[1].Domain);
+        Assert.Equal(2, tc.Logs.Count);
+        Assert.Contains("second github log line", tc.Logs[0].Message);
+        Assert.Contains("first github log line", tc.Logs[1].Message);
+    }
+
+    [Fact]
+    public async Task HandleTrafficContextAsync_SingleSectionRpcs_EmitOnlyRequiredEndpointCalls_AndIsolateFailures()
+    {
+        var failConnections = false;
+        var failDns = false;
+        using var handler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/connections" && failConnections)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            if (path == "/fletch/dns/records" && failDns)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+            if (path == "/connections")
+            {
+                const string json = """{"uploadTotal":50,"downloadTotal":75,"connections":[{"id":"c-1","upload":10,"download":20,"chains":["HK-01"],"rule":"MATCH","rulePayload":"","metadata":{"network":"tcp","host":"a.test","destinationIP":"1.1.1.1","destinationPort":"443","process":"app.exe"}}]}""";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                });
+            }
+            if (path == "/fletch/dns/records")
+            {
+                const string json = """{"records":[{"id":1,"time":"2026-11-30T16:00:00.000Z","domain":"a.test","qtype":"A","source":"fakeip","answers":["198.18.0.1"],"upstream":"fake-ip","latencyMs":1,"cached":false}]}""";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+        using var ctrl = CreateController("traffic-ctx-sections", handler, running: true);
+        ctrl.Core.AppendGuiLog("single-section log entry");
+
+        // 1. list_connections emits only GET /connections
+        handler.Clear();
+        var connResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "lc-1", Method = "list_connections", Params = new() { Limit = 5 } }, default);
+        Assert.True(connResp.Ok);
+        Assert.Equal(1, handler.CountPath("/connections"));
+        Assert.Equal(0, handler.CountPath("/fletch/dns/records"));
+        Assert.Single(connResp.Data!.TrafficContext!.Connections);
+        Assert.Empty(connResp.Data.TrafficContext.DnsRecords);
+        Assert.Empty(connResp.Data.TrafficContext.Logs);
+
+        // 2. list_dns_records emits only GET /fletch/dns/records
+        handler.Clear();
+        var dnsResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "ld-1", Method = "list_dns_records", Params = new() { Limit = 5 } }, default);
+        Assert.True(dnsResp.Ok);
+        Assert.Equal(0, handler.CountPath("/connections"));
+        Assert.Equal(1, handler.CountPath("/fletch/dns/records"));
+        Assert.Empty(dnsResp.Data!.TrafficContext!.Connections);
+        Assert.Single(dnsResp.Data.TrafficContext.DnsRecords);
+        Assert.Empty(dnsResp.Data.TrafficContext.Logs);
+
+        // 3. list_logs emits zero HTTP calls
+        handler.Clear();
+        var logResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "ll-1", Method = "list_logs", Params = new() { Limit = 5 } }, default);
+        Assert.True(logResp.Ok);
+        Assert.Empty(handler.Requests);
+        Assert.Empty(logResp.Data!.TrafficContext!.Connections);
+        Assert.Empty(logResp.Data.TrafficContext.DnsRecords);
+        Assert.Single(logResp.Data.TrafficContext.Logs);
+
+        // 4. Failing /connections does not block /fletch/dns/records or logs
+        ctrl.Connections.Invalidate();
+        failConnections = true;
+        failDns = false;
+        handler.Clear();
+        var partialDnsResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "pf-1", Method = "query_traffic_context", Params = new() { Limit = 5 } }, default);
+        Assert.True(partialDnsResp.Ok);
+        Assert.Empty(partialDnsResp.Data!.TrafficContext!.Connections);
+        Assert.Single(partialDnsResp.Data.TrafficContext.DnsRecords);
+        Assert.Single(partialDnsResp.Data.TrafficContext.Logs);
+
+        // 5. Failing /fletch/dns/records does not block /connections or logs
+        ctrl.Connections.Invalidate();
+        failConnections = false;
+        failDns = true;
+        handler.Clear();
+        var partialConnResp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "pf-2", Method = "query_traffic_context", Params = new() { Limit = 5 } }, default);
+        Assert.True(partialConnResp.Ok);
+        Assert.Single(partialConnResp.Data!.TrafficContext!.Connections);
+        Assert.Empty(partialConnResp.Data.TrafficContext.DnsRecords);
+        Assert.Single(partialConnResp.Data.TrafficContext.Logs);
+    }
+
+    [Fact]
+    public async Task HandleTrafficContextAsync_Simulated150MsPerEndpoint_OverlapsConnectionsAndDnsLatency()
+    {
+        const int simulatedDelayMs = 150;
+        using var handler = new RecordingClashHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path is "/connections" or "/fletch/dns/records")
+                await Task.Delay(simulatedDelayMs, ct);
+            return RecordingClashHandler.DefaultResponse(req.Method, path);
+        });
+        using var ctrl = CreateController("traffic-ctx-latency", handler, running: true);
+
+        // Warm up JIT/connection pipeline once with cache invalidation afterward
+        _ = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "tc-warm", Method = "query_traffic_context", Params = new() { Limit = 5 } }, default);
+        ctrl.Connections.Invalidate();
+        handler.Clear();
+
+        var sw = Stopwatch.StartNew();
+        var resp = await ctrl.ControlServer.DispatchRequestAsync(
+            new() { Id = "tc-lat", Method = "query_traffic_context", Params = new() { Limit = 5 } }, default);
+        sw.Stop();
+
+        Assert.True(resp.Ok);
+        Assert.Equal(1, handler.CountPath("/connections"));
+        Assert.Equal(1, handler.CountPath("/fletch/dns/records"));
+        // Sequential execution of 2 x 150ms endpoints takes ~300ms; parallel execution should complete near ~150ms.
+        Assert.True(sw.ElapsedMilliseconds < simulatedDelayMs * 2 - 40,
+            $"Expected parallel execution (~{simulatedDelayMs}ms, <{simulatedDelayMs * 2 - 40}ms vs ~{simulatedDelayMs * 2}ms sequential), got {sw.ElapsedMilliseconds}ms");
+    }
 }

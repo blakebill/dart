@@ -60,11 +60,18 @@ $platform = 'x64'
 $fletchArch = 'amd64'
 ```
 
-### 1. Lint & Format (C# Formatting & PowerShell Analysis)
+### 1. Lint, Format & NuGet Vulnerability Audit
 
-Mirrors `lint-and-format` -> `Run shared lint and format checks` in `.github/workflows/ci.yml`:
+Mirrors `lint-and-format` in `.github/workflows/ci.yml` and `.github/workflows/security-audit.yml`:
 
 ```powershell
+# Restore with transitive NuGet auditing (fails on moderate/high/critical NU1902-NU1904 via Directory.Build.props)
+dotnet restore Dart.sln
+
+# Print full direct and transitive vulnerability report
+dotnet list Dart.sln package --vulnerable --include-transitive
+
+# Run C# formatting and PowerShell static analysis
 ./scripts/lint.ps1
 ```
 

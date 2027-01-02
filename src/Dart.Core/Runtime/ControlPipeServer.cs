@@ -428,8 +428,15 @@ internal sealed class ControlPipeServer(
         var limit = Math.Clamp(p.Limit ?? 30, 1, 100);
         var q = p.Query?.Trim() ?? "";
         var ctx = new ControlTrafficContextDto();
+        var connTask = incConns
+            ? TryAsync(() => connections.GetSnapshotAsync(ct))
+            : Task.FromResult<ConnectionSnapshotView?>(null);
+        var dnsTask = incDns
+            ? TryAsync(() => api.GetDnsRecordsAsync(ct))
+            : Task.FromResult<DnsRecordsSnapshot?>(null);
+        await CA(Task.WhenAll(connTask, dnsTask));
         if (incConns) {
-            var snap = await CA(TryAsync(() => connections.GetSnapshotAsync(ct)));
+            var snap = connTask.Result;
             if (snap != null) {
                 (ctx.ActiveConnections, ctx.UploadTotal, ctx.DownloadTotal, ctx.UploadRate, ctx.DownloadRate) =
                     (snap.TotalConnections, snap.Up, snap.Down, snap.TotalUpRate, snap.TotalDownRate);
@@ -451,7 +458,7 @@ internal sealed class ControlPipeServer(
             }
         }
         if (incDns) {
-            var dns = await CA(TryAsync(() => api.GetDnsRecordsAsync(ct)));
+            var dns = dnsTask.Result;
             if (dns?.Records is { Count: > 0 } recs) {
                 for (var i = recs.Count - 1; i >= 0 && ctx.DnsRecords.Count < limit; i--) {
                     var r = recs[i];

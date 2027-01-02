@@ -713,12 +713,50 @@ public sealed partial class ToolboxService(
     public string RedactForExport(string? text) => RedactWithMatcher(text, GetCachedSecretMatcher());
     public async Task<string> RedactForExportAsync(string? text, CancellationToken ct = default) =>
         RedactWithMatcher(text, await CA(GetCachedSecretMatcherAsync(ct)));
+    internal Task WarmSecretMatcherAsync(CancellationToken ct = default) => GetCachedSecretMatcherAsync(ct);
+    internal void ScheduleSecretMatcherWarmup(bool onlyIfWarmed = false) {
+        if (onlyIfWarmed) {
+            lock (_secretCacheLock) {
+                if (_secretCache == null && _secretCacheRebuild == null) return;
+            }
+        }
+        Task<SecretMatcher?> task;
+        using (ExecutionContext.SuppressFlow())
+            task = GetCachedSecretMatcherAsync();
+        if (!task.IsCompletedSuccessfully) {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+    }
     internal static void ParseBareDnsHostPort(string spec, out string host, out int port) { if (!TrySplitHostPort(spec, out host, out port)) port = 53; }
     private SecretMatcher? GetCachedSecretMatcher() {
         var (sv, sec) = (store.SecretMaterialVersion, core.ClashApiSecret ?? "");
-        lock (_secretCacheLock)
+        Task<SecretMatcher?>? existingTask = null;
+        TaskCompletionSource<SecretMatcher?>? ownedTcs = null;
+        object? token = null;
+        lock (_secretCacheLock) {
             if (_secretCache is { } c && c.SecretVer == sv && Eq(c.ApiSecret, sec)) return c.Matcher;
-        return BuildAndCacheSecretMatcher(sv, sec, token: null);
+            if (_secretCacheRebuild is { } inflight && inflight.SecretVer == sv && Eq(inflight.ApiSecret, sec)) {
+                existingTask = inflight.Task;
+            } else {
+                ownedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                token = new object();
+                _secretCacheRebuild = (sv, sec, ownedTcs.Task, token);
+            }
+        }
+        if (existingTask != null) return existingTask.GetAwaiter().GetResult();
+        try {
+            var m = BuildAndCacheSecretMatcher(sv, sec, token);
+            ownedTcs!.TrySetResult(m);
+            return m;
+        } catch (Exception ex) {
+            ownedTcs!.TrySetException(ex);
+            _ = ownedTcs.Task.Exception;
+            throw;
+        }
     }
     private Task<SecretMatcher?> GetCachedSecretMatcherAsync(CancellationToken ct = default) {
         if (ct.IsCancellationRequested) return Task.FromCanceled<SecretMatcher?>(ct);

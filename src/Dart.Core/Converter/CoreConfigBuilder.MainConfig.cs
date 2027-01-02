@@ -434,26 +434,84 @@ public static partial class CoreConfigBuilder {
         return sb.ToString();
     }
 
-    public static void HarvestMainConfigSecrets(
-        string? mainConfigYaml, Action<string?> addSecret, Action<string?> addUrl) {
-        if (string.IsNullOrWhiteSpace(mainConfigYaml)) return;
-        using var doc = TryParseMainConfigToJsonDoc(mainConfigYaml);
-        if (doc == null || doc.RootElement.ValueKind != JK.Object) return;
+    private const int MaxHarvestedYamlSecretsCacheEntries = 32;
+    private const int MaxHarvestedYamlSecretsCacheChars = 2 * 1024 * 1024;
+    private sealed record HarvestedYamlSecretsEntry(string RawYaml, string[] Secrets, string[] Urls);
+    private static readonly Lock _harvestedYamlSecretsCacheLock = new();
+    private static readonly Dictionary<string, LinkedListNode<HarvestedYamlSecretsEntry>> _harvestedYamlSecretsCache = new(OrdCmp);
+    private static readonly LinkedList<HarvestedYamlSecretsEntry> _harvestedYamlSecretsLru = new();
+    private static long _harvestedYamlSecretsCacheChars;
+
+    internal static int HarvestedYamlSecretsCacheCountForTest {
+        get { lock (_harvestedYamlSecretsCacheLock) return _harvestedYamlSecretsCache.Count; }
+    }
+
+    internal static void ClearHarvestedYamlSecretsCacheForTest() {
+        lock (_harvestedYamlSecretsCacheLock) {
+            _harvestedYamlSecretsCache.Clear();
+            _harvestedYamlSecretsLru.Clear();
+            _harvestedYamlSecretsCacheChars = 0;
+        }
+    }
+
+    private static bool TryGetHarvestedYamlSecretsCached(string rawYaml, out HarvestedYamlSecretsEntry entry) {
+        lock (_harvestedYamlSecretsCacheLock) {
+            if (_harvestedYamlSecretsCache.TryGetValue(rawYaml, out var node)) {
+                if (!ReferenceEquals(node, _harvestedYamlSecretsLru.First)) {
+                    _harvestedYamlSecretsLru.Remove(node);
+                    _harvestedYamlSecretsLru.AddFirst(node);
+                }
+                entry = node.Value;
+                return true;
+            }
+        }
+        entry = null!;
+        return false;
+    }
+
+    private static void PutHarvestedYamlSecretsCache(HarvestedYamlSecretsEntry entry) {
+        if (entry.RawYaml.Length > MaxMainConfigYamlChars) return;
+        lock (_harvestedYamlSecretsCacheLock) {
+            if (_harvestedYamlSecretsCache.TryGetValue(entry.RawYaml, out var existing)) {
+                existing.Value = entry;
+                if (!ReferenceEquals(existing, _harvestedYamlSecretsLru.First)) {
+                    _harvestedYamlSecretsLru.Remove(existing);
+                    _harvestedYamlSecretsLru.AddFirst(existing);
+                }
+                return;
+            }
+            var node = _harvestedYamlSecretsLru.AddFirst(entry);
+            _harvestedYamlSecretsCache[entry.RawYaml] = node;
+            _harvestedYamlSecretsCacheChars += entry.RawYaml.Length;
+            while (_harvestedYamlSecretsCache.Count > MaxHarvestedYamlSecretsCacheEntries
+                || (_harvestedYamlSecretsCache.Count > 1 && _harvestedYamlSecretsCacheChars > MaxHarvestedYamlSecretsCacheChars)) {
+                var tail = _harvestedYamlSecretsLru.Last;
+                if (tail == null) break;
+                _harvestedYamlSecretsLru.RemoveLast();
+                _harvestedYamlSecretsCache.Remove(tail.Value.RawYaml);
+                _harvestedYamlSecretsCacheChars = Math.Max(0L, _harvestedYamlSecretsCacheChars - tail.Value.RawYaml.Length);
+            }
+        }
+    }
+
+    private static (string[] Secrets, string[] Urls) ExtractMainConfigSecrets(JsonElement root) {
+        List<string> secrets = [];
+        List<string> urls = [];
 
         void EmitAuth(JsonElement item) {
             var raw = item.ValueKind == JK.String ? item.GetString()
                 : item.ValueKind == JK.Number ? item.GetRawText() : null;
             if (string.IsNullOrWhiteSpace(raw)) return;
             var entry = raw.Trim();
-            addSecret?.Invoke(entry);
+            secrets.Add(entry);
             if (entry.IndexOf(':') is >= 0 and var colon && colon + 1 < entry.Length)
-                addSecret?.Invoke(entry[(colon + 1)..]);
+                secrets.Add(entry[(colon + 1)..]);
         }
 
         void EmitDnsUrl(JsonElement item) {
             if (item.ValueKind != JK.String || item.GetString()?.Trim() is not { Length: > 0 } raw) return;
             var (bp, _) = SplitDnsFrag(raw);
-            if (bp.Contains("://", Ord) && !bp.StartsWith("dhcp://", Ci)) addUrl?.Invoke(bp);
+            if (bp.Contains("://", Ord) && !bp.StartsWith("dhcp://", Ci)) urls.Add(bp);
         }
 
         void EmitDnsUrlOrArray(JsonElement val) {
@@ -469,9 +527,9 @@ public static partial class CoreConfigBuilder {
                     var k = p.Name.Trim();
                     if (EqI(k, "secret")) {
                         if (p.Value.ValueKind == JK.String && p.Value.GetString()?.Trim() is { Length: > 0 } sv)
-                            addSecret?.Invoke(sv);
+                            secrets.Add(sv);
                         else if (p.Value.ValueKind == JK.Number && p.Value.GetRawText().Trim() is { Length: > 0 } nv)
-                            addSecret?.Invoke(nv);
+                            secrets.Add(nv);
                     } else if (p.Value.ValueKind is JK.Object or JK.Array) {
                         WalkSecrets(p.Value, depth + 1);
                     }
@@ -482,7 +540,7 @@ public static partial class CoreConfigBuilder {
             }
         }
 
-        foreach (var p in doc.RootElement.EnumerateObject()) {
+        foreach (var p in root.EnumerateObject()) {
             var k = p.Name.Trim();
             if (EqI(k, "authentication")) {
                 if (p.Value.ValueKind is JK.String or JK.Number) EmitAuth(p.Value);
@@ -497,7 +555,30 @@ public static partial class CoreConfigBuilder {
                 }
             }
         }
-        WalkSecrets(doc.RootElement, 0);
+        WalkSecrets(root, 0);
+        return (secrets.Count == 0 ? [] : [.. secrets], urls.Count == 0 ? [] : [.. urls]);
+    }
+
+    public static void HarvestMainConfigSecrets(
+        string? mainConfigYaml, Action<string?> addSecret, Action<string?> addUrl) {
+        if (string.IsNullOrWhiteSpace(mainConfigYaml)) return;
+        if (!TryGetHarvestedYamlSecretsCached(mainConfigYaml, out var entry)) {
+            if (Volatile.Read(ref _cachedMainConfig) is { } cachedMain && Eq(cachedMain.RawYaml, mainConfigYaml)) {
+                var (secrets, urls) = ExtractMainConfigSecrets(cachedMain.Overlay.Root);
+                entry = new HarvestedYamlSecretsEntry(mainConfigYaml, secrets, urls);
+            } else {
+                using var doc = TryParseMainConfigToJsonDoc(mainConfigYaml);
+                if (doc == null || doc.RootElement.ValueKind != JK.Object) {
+                    entry = new HarvestedYamlSecretsEntry(mainConfigYaml, [], []);
+                } else {
+                    var (secrets, urls) = ExtractMainConfigSecrets(doc.RootElement);
+                    entry = new HarvestedYamlSecretsEntry(mainConfigYaml, secrets, urls);
+                }
+            }
+            PutHarvestedYamlSecretsCache(entry);
+        }
+        if (addSecret != null) foreach (var s in entry.Secrets) addSecret(s);
+        if (addUrl != null) foreach (var u in entry.Urls) addUrl(u);
     }
 
     // --- Main Config Parsing & Merge Internals ---

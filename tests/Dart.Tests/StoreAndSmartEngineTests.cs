@@ -4715,6 +4715,376 @@ public sealed class StoreAndSmartEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task RedactForExport_SyncAndAsyncCoalesceSingleFlight_AndBackgroundWarmupRefreshesOnStoreMutation()
+    {
+        var dir = Path.Combine(_tempDir, "secret-sync-async-coalesce");
+        var store = new AppStore(dir);
+        var sub = store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-sa-1",
+            Name = "SyncAsync Profile",
+            Url = "https://sub.example.com/api/syncAsyncSecret01",
+            Format = "clash",
+            Nodes =
+            [
+                new ProxyNode
+                {
+                    Name = "Node-1",
+                    Type = "trojan",
+                    Server = "sa1.secret.example",
+                    Port = 443,
+                    Password = "syncAsyncPassword01"
+                }
+            ]
+        }, makeActiveIfNone: true);
+
+        using var core = new CoreManager(store);
+        using var api = new ClashApiClient();
+        const string sample = "leak syncAsyncPassword01 syncAsyncSecret01";
+
+        // 1. Async caller starts rebuild; concurrent sync caller joins the same in-flight task
+        var tbAsyncFirst = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered1 = new ManualResetEventSlim(false);
+        using var release1 = new ManualResetEventSlim(false);
+        tbAsyncFirst.BeforeHarvestSecretsHookForTest = () =>
+        {
+            entered1.Set();
+            Assert.True(release1.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var asyncTask1 = tbAsyncFirst.RedactForExportAsync(sample);
+        Assert.True(entered1.Wait(TimeSpan.FromSeconds(5)));
+        var syncJoinedTask = Task.Run(() => tbAsyncFirst.RedactForExport(sample));
+        await Task.Delay(30);
+        Assert.False(syncJoinedTask.IsCompleted);
+        release1.Set();
+
+        var asyncRes1 = await asyncTask1;
+        var syncRes1 = await syncJoinedTask;
+        tbAsyncFirst.BeforeHarvestSecretsHookForTest = null;
+        Assert.Equal(asyncRes1, syncRes1);
+        Assert.DoesNotContain("syncAsyncPassword01", syncRes1);
+        Assert.DoesNotContain("syncAsyncSecret01", syncRes1);
+        Assert.Equal(1, tbAsyncFirst.SecretMatcherBuildCountForTest);
+
+        // 2. Sync caller starts rebuild; concurrent async callers join the sync caller's published task
+        var tbSyncFirst = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered2 = new ManualResetEventSlim(false);
+        using var release2 = new ManualResetEventSlim(false);
+        tbSyncFirst.BeforeHarvestSecretsHookForTest = () =>
+        {
+            entered2.Set();
+            Assert.True(release2.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var syncOwnerTask = Task.Run(() => tbSyncFirst.RedactForExport(sample));
+        Assert.True(entered2.Wait(TimeSpan.FromSeconds(5)));
+        var joinedAsyncTasks = Enumerable.Range(0, 4)
+            .Select(_ => tbSyncFirst.RedactForExportAsync(sample))
+            .ToArray();
+        Assert.All(joinedAsyncTasks, t => Assert.False(t.IsCompleted));
+        release2.Set();
+
+        var syncOwnerRes = await syncOwnerTask;
+        var joinedAsyncResults = await Task.WhenAll(joinedAsyncTasks);
+        tbSyncFirst.BeforeHarvestSecretsHookForTest = null;
+        Assert.Equal(asyncRes1, syncOwnerRes);
+        Assert.All(joinedAsyncResults, r => Assert.Equal(asyncRes1, r));
+        Assert.Equal(1, tbSyncFirst.SecretMatcherBuildCountForTest);
+
+        // 3. Sync caller failure propagates to joined async caller and clears slot for retry
+        var tbSyncFail = new ToolboxService(store, core, api, () => Task.FromResult((sub, new BuiltCoreConfig())));
+        using var entered3 = new ManualResetEventSlim(false);
+        using var release3 = new ManualResetEventSlim(false);
+        var failOnce = true;
+        tbSyncFail.BeforeHarvestSecretsHookForTest = () =>
+        {
+            if (failOnce)
+            {
+                entered3.Set();
+                Assert.True(release3.Wait(TimeSpan.FromSeconds(5)));
+                throw new InvalidOperationException("sync harvest boom");
+            }
+        };
+
+        var failingSync = Task.Run(() => tbSyncFail.RedactForExport(sample));
+        Assert.True(entered3.Wait(TimeSpan.FromSeconds(5)));
+        var failingAsync = tbSyncFail.RedactForExportAsync(sample);
+        release3.Set();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failingSync);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failingAsync);
+        Assert.Equal(0, tbSyncFail.SecretMatcherBuildCountForTest);
+
+        failOnce = false;
+        var recovered = tbSyncFail.RedactForExport(sample);
+        tbSyncFail.BeforeHarvestSecretsHookForTest = null;
+        Assert.Equal(asyncRes1, recovered);
+        Assert.Equal(1, tbSyncFail.SecretMatcherBuildCountForTest);
+
+        // 4. DartController background warm-up triggers on AppStore secret-bearing mutations without blocking caller
+        using var ctrl = new DartController(Path.Combine(_tempDir, "secret-warmup-ctrl"));
+        ctrl.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-warm-1",
+            Name = "Warm Profile 1",
+            Url = "https://sub.example.com/api/warmUrlSecret01",
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "W1", Type = "trojan", Server = "w1.example", Port = 443, Password = "warmNodePass01" }]
+        }, makeActiveIfNone: true);
+        _ = ctrl.Store.GetSubscription("sub-warm-1");
+        Assert.Equal("sub-warm-1", ctrl.Store.CachedProfileIdForTest);
+
+        // Initial warm populates _secretCache
+        var initial = ctrl.Toolbox.RedactForExport("warmNodePass01");
+        Assert.DoesNotContain("warmNodePass01", initial);
+        Assert.Equal(1, ctrl.Toolbox.SecretMatcherBuildCountForTest);
+
+        using var warmupEntered = new ManualResetEventSlim(false);
+        using var warmupRelease = new ManualResetEventSlim(false);
+        var mutationThreadId = Environment.CurrentManagedThreadId;
+        var warmupThreadId = -1;
+        ctrl.Toolbox.BeforeHarvestSecretsHookForTest = () =>
+        {
+            warmupThreadId = Environment.CurrentManagedThreadId;
+            warmupEntered.Set();
+            Assert.True(warmupRelease.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        // Mutation must return immediately while background warm-up is gated
+        ctrl.Store.SetSubscriptionOverrideYaml(
+            "sub-warm-1",
+            "dns:\n  nameserver:\n    - https://dns.example/overrideWarmSecret02\n");
+        Assert.True(warmupEntered.Wait(TimeSpan.FromSeconds(5)), "Expected background warm-up to start after SetSubscriptionOverrideYaml.");
+        Assert.NotEqual(mutationThreadId, warmupThreadId);
+        warmupRelease.Set();
+
+        // Subsequent redaction joins or hits the warmed cache with exactly 1 additional build
+        var afterWarm = await ctrl.Toolbox.RedactForExportAsync("leak overrideWarmSecret02 warmNodePass01");
+        ctrl.Toolbox.BeforeHarvestSecretsHookForTest = null;
+        Assert.DoesNotContain("overrideWarmSecret02", afterWarm);
+        Assert.DoesNotContain("warmNodePass01", afterWarm);
+        Assert.Equal(2, ctrl.Toolbox.SecretMatcherBuildCountForTest);
+    }
+
+    [Fact]
+    public void HarvestMainConfigSecrets_ReusesMainConfigCacheAndBoundedLruCache_WithoutReparsingYaml()
+    {
+        CoreConfigBuilder.ClearHarvestedYamlSecretsCacheForTest();
+        const string mainYaml = """
+            mixed-port: 7890
+            authentication:
+              - "alice:mainAuthSecret01"
+            dns:
+              nameserver:
+                - https://dns.example/mainDnsSecret01
+            custom:
+              secret: mainNestedSecret01
+            """;
+        const string globalMergeYaml = """
+            dns:
+              fallback:
+                - https://fallback.example/globalMergeSecret02
+            extra:
+              secret: globalNestedSecret02
+            """;
+        const string overrideYaml = """
+            authentication:
+              - "bob:overrideAuthSecret03"
+            dns:
+              nameserver-policy:
+                "+.corp.internal": https://corp.example/overrideDnsSecret03
+            """;
+
+        // Warm _cachedMainConfig via ComputeMainConfigTopologyKey before calling HarvestMainConfigSecrets
+        _ = CoreConfigBuilder.ComputeMainConfigTopologyKey(mainYaml);
+
+        var parseCount = 0;
+        CoreConfigBuilder.RestrictedYamlParseObserverForTest = _ => Interlocked.Increment(ref parseCount);
+        try
+        {
+            List<string> mainSecrets = [], mainUrls = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(mainYaml, s => { if (s != null) mainSecrets.Add(s); }, u => { if (u != null) mainUrls.Add(u); });
+            Assert.Equal(0, parseCount);
+            Assert.Contains("mainAuthSecret01", mainSecrets);
+            Assert.Contains("mainNestedSecret01", mainSecrets);
+            Assert.Contains("https://dns.example/mainDnsSecret01", mainUrls);
+
+            // Second call hits bounded LRU cache with 0 parses and identical output
+            List<string> mainSecrets2 = [], mainUrls2 = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(mainYaml, s => { if (s != null) mainSecrets2.Add(s); }, u => { if (u != null) mainUrls2.Add(u); });
+            Assert.Equal(0, parseCount);
+            Assert.Equal(mainSecrets, mainSecrets2);
+            Assert.Equal(mainUrls, mainUrls2);
+
+            // GlobalProfileMergeYaml and OverrideYaml parse once each, then reuse cache with 0 parses
+            List<string> mergeSecrets1 = [], mergeUrls1 = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(globalMergeYaml, s => { if (s != null) mergeSecrets1.Add(s); }, u => { if (u != null) mergeUrls1.Add(u); });
+            Assert.Equal(1, parseCount);
+            Assert.Contains("globalNestedSecret02", mergeSecrets1);
+            Assert.Contains("https://fallback.example/globalMergeSecret02", mergeUrls1);
+
+            List<string> mergeSecrets2 = [], mergeUrls2 = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(globalMergeYaml, s => { if (s != null) mergeSecrets2.Add(s); }, u => { if (u != null) mergeUrls2.Add(u); });
+            Assert.Equal(1, parseCount);
+            Assert.Equal(mergeSecrets1, mergeSecrets2);
+            Assert.Equal(mergeUrls1, mergeUrls2);
+
+            List<string> ovSecrets1 = [], ovUrls1 = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(overrideYaml, s => { if (s != null) ovSecrets1.Add(s); }, u => { if (u != null) ovUrls1.Add(u); });
+            Assert.Equal(2, parseCount);
+            Assert.Contains("overrideAuthSecret03", ovSecrets1);
+            Assert.Contains("https://corp.example/overrideDnsSecret03", ovUrls1);
+
+            List<string> ovSecrets2 = [], ovUrls2 = [];
+            CoreConfigBuilder.HarvestMainConfigSecrets(overrideYaml, s => { if (s != null) ovSecrets2.Add(s); }, u => { if (u != null) ovUrls2.Add(u); });
+            Assert.Equal(2, parseCount);
+            Assert.Equal(ovSecrets1, ovSecrets2);
+            Assert.Equal(ovUrls1, ovUrls2);
+
+            // Cache remains strictly bounded when many unique overrides are processed
+            for (var i = 0; i < 50; i++)
+            {
+                var uniqueYaml = $"extra:\n  secret: boundedSecretValue_{i:D3}\n";
+                CoreConfigBuilder.HarvestMainConfigSecrets(uniqueYaml, static _ => { }, static _ => { });
+            }
+            Assert.True(CoreConfigBuilder.HarvestedYamlSecretsCacheCountForTest <= 32,
+                $"Expected bounded YAML secrets cache <= 32 entries, got {CoreConfigBuilder.HarvestedYamlSecretsCacheCountForTest}.");
+        }
+        finally
+        {
+            CoreConfigBuilder.RestrictedYamlParseObserverForTest = null;
+        }
+    }
+
+    [Fact]
+    public async Task ControlPipeServer_AsyncRpcHandlers_YieldBeforeColdSecretHarvest_AndRedactAllPaths()
+    {
+        const string secretPass = "ctrlAsyncRpcPass987";
+        const string secretUrl = "https://provider.example/sub/ctrlAsyncRpcTok987";
+
+        using var ctrl1 = new DartController(Path.Combine(_tempDir, "ctrl-rpc-logs"));
+        ctrl1.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadOnly);
+        ctrl1.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rpc-1",
+            Name = "RPC Profile",
+            Url = secretUrl,
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-1", Type = "trojan", Server = "rpc.secret.example", Port = 443, Password = secretPass }]
+        }, makeActiveIfNone: true);
+        for (var i = 0; i < 5; i++)
+            ctrl1.Core.AppendGuiLog($"log-{i} pass={secretPass} url={secretUrl}");
+
+        // 1. Cold-cache list_logs yields before HarvestSecrets runs and redacts every log line with 1 build
+        using var enteredLogs = new ManualResetEventSlim(false);
+        using var releaseLogs = new ManualResetEventSlim(false);
+        var callerThread1 = Environment.CurrentManagedThreadId;
+        var harvestThread1 = -1;
+        ctrl1.Toolbox.BeforeHarvestSecretsHookForTest = () =>
+        {
+            harvestThread1 = Environment.CurrentManagedThreadId;
+            enteredLogs.Set();
+            Assert.True(releaseLogs.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var logsTask = ctrl1.ControlServer.DispatchRequestAsync(
+            new() { Id = "r1", Method = "list_logs", Params = new() { Limit = 10 } }, default);
+        Assert.False(logsTask.IsCompleted);
+        Assert.True(enteredLogs.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(logsTask.IsCompleted);
+        releaseLogs.Set();
+
+        var logsResp = await logsTask;
+        ctrl1.Toolbox.BeforeHarvestSecretsHookForTest = null;
+        Assert.True(logsResp.Ok);
+        Assert.NotEqual(callerThread1, harvestThread1);
+        Assert.Equal(1, ctrl1.Toolbox.SecretMatcherBuildCountForTest);
+        Assert.NotEmpty(logsResp.Data!.TrafficContext!.Logs);
+        Assert.All(logsResp.Data.TrafficContext.Logs, l =>
+        {
+            Assert.DoesNotContain(secretPass, l.Message);
+            Assert.DoesNotContain("ctrlAsyncRpcTok987", l.Message);
+        });
+
+        // 2. Cold-cache error catch path yields before HarvestSecrets, redacts secret from error, and honors CancellationToken
+        using var ctrl2 = new DartController(Path.Combine(_tempDir, "ctrl-rpc-err"));
+        ctrl2.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadWrite);
+        ctrl2.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rpc-2",
+            Name = "RPC Err Profile",
+            Url = secretUrl,
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-2", Type = "trojan", Server = "rpc2.secret.example", Port = 443, Password = secretPass }]
+        }, makeActiveIfNone: true);
+
+        using var enteredErr = new ManualResetEventSlim(false);
+        using var releaseErr = new ManualResetEventSlim(false);
+        var callerThread2 = Environment.CurrentManagedThreadId;
+        var harvestThread2 = -1;
+        ctrl2.Toolbox.BeforeHarvestSecretsHookForTest = () =>
+        {
+            harvestThread2 = Environment.CurrentManagedThreadId;
+            enteredErr.Set();
+            Assert.True(releaseErr.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var errTask = ctrl2.ControlServer.DispatchRequestAsync(
+            new() { Id = "r2", Method = "select_node", Params = new() { Node = $"missing-{secretPass}" } }, default);
+        Assert.False(errTask.IsCompleted);
+        Assert.True(enteredErr.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(errTask.IsCompleted);
+        releaseErr.Set();
+
+        var errResp = await errTask;
+        ctrl2.Toolbox.BeforeHarvestSecretsHookForTest = null;
+        Assert.False(errResp.Ok);
+        Assert.Equal("not_found", errResp.ErrorCode);
+        Assert.NotEqual(callerThread2, harvestThread2);
+        Assert.DoesNotContain(secretPass, errResp.Error);
+        Assert.Equal(1, ctrl2.Toolbox.SecretMatcherBuildCountForTest);
+
+        // 3. Cold-cache diagnose_network yields before HarvestSecrets and redacts check details
+        using var ctrl3 = new DartController(Path.Combine(_tempDir, "ctrl-rpc-diag"));
+        ctrl3.Store.UpdateSettings(s => s.ControlMode = ControlConstants.ModeReadOnly);
+        ctrl3.Store.SaveSubscription(new HydratedSubscription
+        {
+            Id = "sub-rpc-3",
+            Name = "RPC Diag Profile",
+            Url = secretUrl,
+            Format = "clash",
+            Nodes = [new ProxyNode { Name = "HK-3", Type = "trojan", Server = "rpc3.secret.example", Port = 443, Password = secretPass }]
+        }, makeActiveIfNone: true);
+        ctrl3.Toolbox.ProbePortOverrideForTest = static (_, _) => Task.FromResult((false, 1L));
+        ctrl3.Toolbox.ProbeSystemDnsOverrideForTest = static (host, _) => Task.FromResult(new DnsProbeItem
+        {
+            Id = "system", Address = host, Via = "system", Status = "pass", Answers = ["1.1.1.1"], DurationMs = 1
+        });
+        ctrl3.Toolbox.ProbeEgressIpOverrideForTest = static (_, _) =>
+            Task.FromResult<(string?, long, string?)>((null, 1L, $"proxy error with {secretPass}"));
+
+        using var enteredDiag = new ManualResetEventSlim(false);
+        using var releaseDiag = new ManualResetEventSlim(false);
+        ctrl3.Toolbox.BeforeHarvestSecretsHookForTest = () =>
+        {
+            enteredDiag.Set();
+            Assert.True(releaseDiag.Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        var diagTask = ctrl3.ControlServer.DispatchRequestAsync(new() { Id = "r3", Method = "diagnose_network" }, default);
+        Assert.True(enteredDiag.Wait(TimeSpan.FromSeconds(5)));
+        Assert.False(diagTask.IsCompleted);
+        releaseDiag.Set();
+
+        var diagResp = await diagTask;
+        ctrl3.Toolbox.BeforeHarvestSecretsHookForTest = null;
+        Assert.True(diagResp.Ok);
+        Assert.Equal(1, ctrl3.Toolbox.SecretMatcherBuildCountForTest);
+        Assert.All(diagResp.Data!.Diagnostics!.Checks, c => Assert.DoesNotContain(secretPass, c.Detail));
+    }
+
+    [Fact]
     public void AppStore_BindAddressValidationRepair_Fingerprint_And_ClashConfigsAotJson()
     {
         var dir = Path.Combine(_tempDir, "lan-store");

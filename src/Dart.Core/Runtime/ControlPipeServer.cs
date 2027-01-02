@@ -222,6 +222,13 @@ internal sealed class ControlPipeServer(
     }
     private static ControlRpcResponse Fail(string id, string code, string message, ControlRpcResultData? data = null) =>
         new() { Id = id, Ok = false, ErrorCode = code, Error = message, Data = data };
+    private async Task<ControlRpcResponse> FailRedactedAsync(string id, string code, string message, CancellationToken ct) {
+        try {
+            return Fail(id, code, await CA(toolbox.RedactForExportAsync(message, ct)));
+        } catch (OperationCanceledException) {
+            return Fail(id, "cancelled", "Operation timed out or was cancelled.");
+        }
+    }
 
     internal async Task<ControlRpcResponse> DispatchRequestAsync(ControlRpcRequest req, CancellationToken ct) {
         var id = req.Id ?? "";
@@ -261,15 +268,15 @@ internal sealed class ControlPipeServer(
                 _ => Fail(id, "unknown_method", $"Unknown control method '{req.Method}'.")
             };
         } catch (ArgumentException ex) {
-            return Fail(id, "invalid_params", toolbox.RedactForExport(ex.Message));
+            return await CA(FailRedactedAsync(id, "invalid_params", ex.Message, ct));
         } catch (InvalidOperationException ex) {
-            return Fail(id, "invalid_state", toolbox.RedactForExport(ex.Message));
+            return await CA(FailRedactedAsync(id, "invalid_state", ex.Message, ct));
         } catch (KeyNotFoundException ex) {
-            return Fail(id, "not_found", toolbox.RedactForExport(ex.Message));
+            return await CA(FailRedactedAsync(id, "not_found", ex.Message, ct));
         } catch (OperationCanceledException) {
             return Fail(id, "cancelled", "Operation timed out or was cancelled.");
         } catch (Exception ex) {
-            return Fail(id, "internal_error", toolbox.RedactForExport(ex.Message));
+            return await CA(FailRedactedAsync(id, "internal_error", ex.Message, ct));
         }
     }
 
@@ -357,11 +364,12 @@ internal sealed class ControlPipeServer(
         var r = await CA(host.ExplainRouteAsync(rawTarget, net, p.ProcessName, p.ResolveDns ?? true, ct));
         var ruleText = HasText(r.MatchedPayload) ? $"{r.MatchedType},{r.MatchedPayload},{r.Chain.FirstOrDefault() ?? r.FinalOutbound}"
             : $"{r.MatchedType},{r.Chain.FirstOrDefault() ?? r.FinalOutbound}";
+        var dnsError = r.DnsError != null ? await CA(toolbox.RedactForExportAsync(r.DnsError, ct)) : null;
         return Ok(id, new() {
             Route = new() {
                 Input = r.Input, Host = r.Host, Port = r.Port, Network = net, ProcessName = p.ProcessName?.Trim(),
                 ResolvedIps = [.. r.Addresses], FakeIpFiltered = r.FakeIpFiltered,
-                DnsError = r.DnsError != null ? toolbox.RedactForExport(r.DnsError) : null,
+                DnsError = dnsError,
                 Source = r.Source, MatchedType = r.MatchedType, MatchedPayload = r.MatchedPayload,
                 MatchedRuleText = ruleText, Chain = [.. r.Chain], FinalOutbound = r.FinalOutbound,
                 DnsResolver = r.DnsResolver, DnsDetour = r.DnsDetour, DnsSkipped = r.DnsSkipped,
@@ -375,12 +383,19 @@ internal sealed class ControlPipeServer(
     private async Task<ControlRpcResponse> HandleDiagnoseAsync(string id, CancellationToken ct) {
         var st = host.CaptureRuntimeStatusSnapshotSync();
         var d = await CA(toolbox.RunNetworkDiagnosticsAsync(st.SystemProxyOn, ct));
+        List<ControlDiagCheckDto> checks = new(d.Checks.Count);
+        if (d.Checks.Count > 0) {
+            await CA(toolbox.WarmSecretMatcherAsync(ct));
+            foreach (var c in d.Checks) {
+                checks.Add(new() {
+                    Id = c.Id, Status = c.Status, Detail = await CA(toolbox.RedactForExportAsync(c.Detail, ct)), DurationMs = c.DurationMs
+                });
+            }
+        }
         return Ok(id, new() {
             Diagnostics = new() {
                 GeneratedAt = d.GeneratedAt, PassCount = d.PassCount, WarnCount = d.WarnCount, FailCount = d.FailCount,
-                Checks = [.. d.Checks.Select(c => new ControlDiagCheckDto {
-                    Id = c.Id, Status = c.Status, Detail = toolbox.RedactForExport(c.Detail), DurationMs = c.DurationMs
-                })]
+                Checks = checks
             }
         });
     }
@@ -388,13 +403,19 @@ internal sealed class ControlPipeServer(
     private async Task<ControlRpcResponse> HandleDnsCheckAsync(string id, ControlRpcParams p, CancellationToken ct) {
         if (Blank(p.Target)) throw new ArgumentException("Target domain is required.");
         var r = await CA(toolbox.CompareDnsAsync(p.Target.Trim(), ct));
+        List<ControlDnsProbeDto> probes = new(r.Results.Count);
+        if (r.Results.Any(static x => x.Error != null))
+            await CA(toolbox.WarmSecretMatcherAsync(ct));
+        foreach (var x in r.Results) {
+            probes.Add(new() {
+                Id = x.Id, Address = x.Address, Via = x.Via, Status = x.Status, Answers = [.. x.Answers],
+                DurationMs = x.DurationMs, Error = x.Error != null ? await CA(toolbox.RedactForExportAsync(x.Error, ct)) : null
+            });
+        }
         return Ok(id, new() {
             DnsCompare = new() {
                 Host = r.Host, AssessmentStatus = r.AssessmentStatus, AssessmentResult = r.AssessmentResult,
-                Probes = [.. r.Results.Select(x => new ControlDnsProbeDto {
-                    Id = x.Id, Address = x.Address, Via = x.Via, Status = x.Status, Answers = [.. x.Answers],
-                    DurationMs = x.DurationMs, Error = x.Error != null ? toolbox.RedactForExport(x.Error) : null
-                })]
+                Probes = probes
             }
         });
     }
@@ -465,9 +486,10 @@ internal sealed class ControlPipeServer(
         }
         if (incLogs) {
             var logs = core.GetRecentLogs();
+            if (logs.Count > 0) await CA(toolbox.WarmSecretMatcherAsync(ct));
             for (var i = logs.Count - 1; i >= 0 && ctx.Logs.Count < limit; i--) {
                 var l = logs[i];
-                var redacted = toolbox.RedactForExport(l.Line);
+                var redacted = await CA(toolbox.RedactForExportAsync(l.Line, ct));
                 if (HasText(q) && !redacted.Contains(q, IC) && !l.Level.Contains(q, IC)) continue;
                 ctx.Logs.Add(new() {
                     Time = l.Timestamp.ToLocalTime().ToString("HH:mm:ss"),

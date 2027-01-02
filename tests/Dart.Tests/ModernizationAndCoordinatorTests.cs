@@ -2685,8 +2685,8 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.True(await readerJournal.MarkRecoveryRequiredAsync(rec2.TransactionId, "restart failed token=secret123"));
             Assert.Equal(1, readerJournal.DiskReadCountForTest);
 
-            var (casOk1, casChanged1, casErr1) = await readerJournal.TryCompleteVerifiedAsync(
-                rec2.TransactionId, "ApplyingExternal", "sub-3", "m2");
+            var casOk1 = readerJournal.TryCompleteVerified(
+                rec2.TransactionId, "ApplyingExternal", "sub-3", "m2", out var casChanged1, out var casErr1);
             Assert.False(casOk1);
             Assert.True(casChanged1);
             Assert.Null(casErr1);
@@ -2707,8 +2707,8 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.NotNull(readErr);
             Assert.DoesNotContain("secret456", readErr);
 
-            var (casFaultOk, casFaultChanged, casFaultErr) = await readerJournal.TryCompleteVerifiedAsync(
-                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            var casFaultOk = readerJournal.TryCompleteVerified(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2", out var casFaultChanged, out var casFaultErr);
             Assert.False(casFaultOk);
             Assert.False(casFaultChanged);
             Assert.NotNull(casFaultErr);
@@ -2719,8 +2719,8 @@ public sealed class ModernizationAndCoordinatorTests
 
             // 5. SimulatedWriteFaultForTest invalidates cache and preserves record on disk
             readerJournal.SimulatedWriteFaultForTest = () => new IOException("Disk full");
-            var (writeFaultOk, writeFaultChanged, writeFaultErr) = await readerJournal.TryCompleteVerifiedAsync(
-                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            var writeFaultOk = readerJournal.TryCompleteVerified(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2", out var writeFaultChanged, out var writeFaultErr);
             Assert.False(writeFaultOk);
             Assert.False(writeFaultChanged);
             Assert.Contains("Disk full", writeFaultErr ?? "");
@@ -2729,9 +2729,9 @@ public sealed class ModernizationAndCoordinatorTests
             Assert.Equal(2, readerJournal.ListPending().Count);
             Assert.Equal(4, readerJournal.DiskReadCountForTest);
 
-            // 6. Exact CAS match via TryCompleteVerifiedAsync completes cleanly from cache
-            var (casOk2, casChanged2, casErr2) = await readerJournal.TryCompleteVerifiedAsync(
-                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2");
+            // 6. Exact CAS match via TryCompleteVerified completes cleanly from cache
+            var casOk2 = readerJournal.TryCompleteVerified(
+                rec2.TransactionId, "RecoveryRequired", "sub-3", "m2", out var casChanged2, out var casErr2);
             Assert.True(casOk2);
             Assert.False(casChanged2);
             Assert.Null(casErr2);

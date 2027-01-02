@@ -172,7 +172,6 @@ public sealed class RuntimeService {
     public bool CoreIntended { get => _coreIntended; internal set => _coreIntended = value; }
     public bool ActiveOrIntended => IsCoreRunning || _coreIntended;
     public bool SystemProxyOn { get => _systemProxyOn; internal set => _systemProxyOn = value; }
-    public bool IntendedSysProxy { get => _intendedSysProxy; internal set => _intendedSysProxy = value; }
     public bool HasSystemProxy => _systemProxyOn || _intendedSysProxy;
     public bool ShuttingDown { get => _shuttingDown; internal set => _shuttingDown = value; }
     public bool FallbackDirty { get => _fallbackDirty; internal set => _fallbackDirty = value; }

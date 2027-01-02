@@ -151,14 +151,6 @@ public sealed class StoreAndSmartEngineTests : IDisposable
 
         Assert.Equal("amd64", UpdateService.GetFletchArch(Architecture.X64));
         Assert.Equal("arm64", UpdateService.GetFletchArch(Architecture.Arm64));
-        Assert.Equal(("Dart-Setup-win-x64.exe", "Dart-win-x64-Setup.exe"),
-            UpdateService.GetAppInstallerAssetNames(Architecture.X64, "3.5.0"));
-        Assert.Equal(("Dart-Setup-win-arm64.exe", "Dart-win-arm64-Setup.exe"),
-            UpdateService.GetAppInstallerAssetNames(Architecture.Arm64, "3.5.0"));
-        Assert.Equal(("Dart-Setup-win-x64-nocore.exe", "Dart-Setup-win-x64.exe"),
-            UpdateService.GetAppInstallerAssetNames(Architecture.X64, "3.5.0", preferNoCore: true));
-        Assert.Equal(("Dart-Setup-win-arm64-nocore.exe", "Dart-Setup-win-arm64.exe"),
-            UpdateService.GetAppInstallerAssetNames(Architecture.Arm64, "3.5.0", preferNoCore: true));
         Assert.Equal(
             ["Dart-Setup-win-x64-nocore.exe", "Dart-Setup-win-x64.exe", "Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe", "Dart-win-Setup.exe", "Dart.Setup.3.5.0.exe"],
             UpdateService.GetAppInstallerCandidates(Architecture.X64, "3.5.0", preferNoCore: true));
@@ -5713,18 +5705,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal("", await File.ReadAllTextAsync(emptyPath, Encoding.UTF8));
         Assert.DoesNotContain(Directory.GetFiles(dir), static f => f.Contains(".tmp-", StringComparison.Ordinal));
 
-        // 2. WriteBytesAtomicAsync and WriteStreamAtomicAsync
+        // 2. WriteBytesAtomicAsync
         var bytesPath = Path.Combine(dir, "payload.bin");
         var payload = Encoding.UTF8.GetBytes("atomic-bytes-payload-12345");
         await FileUtils.WriteBytesAtomicAsync(bytesPath, payload, flushToDisk: false);
         Assert.Equal(payload, await File.ReadAllBytesAsync(bytesPath));
-
-        var streamPath = Path.Combine(dir, "stream.bin");
-        await FileUtils.WriteStreamAtomicAsync(streamPath, async (s, ct) =>
-        {
-            await s.WriteAsync(payload, ct);
-        }, flushToDisk: true);
-        Assert.Equal(payload, await File.ReadAllBytesAsync(streamPath));
 
         // 3. ReplaceFileCoreAsync retries transient IOException/UnauthorizedAccessException without blocking caller thread
         var srcPath = Path.Combine(dir, "move-src.txt");

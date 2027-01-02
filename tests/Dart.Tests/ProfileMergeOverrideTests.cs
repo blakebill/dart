@@ -1521,7 +1521,7 @@ public sealed class ProfileMergeOverrideTests(ITestOutputHelper output)
         node1.Alpn!.Add("http/1.1");
         node1.WsOpts!.Path = "/mutated";
         node1.WsOpts.Headers!["Host"] = "mutated.invalid";
-        node1.RawProxy!["injected"] = JsonDocument.Parse("\"bad\"").RootElement.Clone();
+        node1.RawProxy!["injected"] = JsonElement.Parse("\"bad\"");
         merged1.Nodes.Clear();
 
         var grp1 = Assert.Single(merged1.PolicyGroups, static g => g.Name == "Isolated-Group");

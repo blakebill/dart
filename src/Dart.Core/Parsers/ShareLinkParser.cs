@@ -489,7 +489,7 @@ public static class ShareLinkParser {
             if (line.StartsWith("http://", Ci) || line.StartsWith("https://", Ci)) {
                 node = ParseSocksOrHttpUri(line, line.StartsWith("https://", Ci) ? "https" : "http", out reason);
             } else if (line.Contains("://", Ord)) {
-                TryParseSingleLink(line, out node, out reason);
+                _ = TryParseSingleLink(line, out node, out reason);
             } else {
                 node = ParseHostPortShorthand(line, defProto, out reason);
             }

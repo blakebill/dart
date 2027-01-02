@@ -16,6 +16,9 @@ namespace Dart.Tests;
 
 public sealed class ParsersAndConverterTests : IDisposable
 {
+    private static readonly string[] ReservedOutboundNamesUpper = ["DIRECT", "GLOBAL", "REJECT"];
+    private static readonly string[] ExtraUtlsFingerprints = ["chrome", "ios", "random", "randomized"];
+    private static readonly string?[] ExpectedHaloUdpRelayModes = ["stream", "h2", "native", "auto", "tcp", "invalid-mode", "native"];
     private readonly string _tempDir;
 
     public ParsersAndConverterTests()
@@ -618,7 +621,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             new() { Name = "Reject", Type = "ss", Server = "1.1.1.3", Port = 443 }
         };
         SubscriptionService.DeduplicateNodeNames(nodes);
-        Assert.All(nodes, n => Assert.DoesNotContain(n.Name.ToUpperInvariant(), new[] { "DIRECT", "GLOBAL", "REJECT" }));
+        Assert.All(nodes, n => Assert.DoesNotContain(n.Name.ToUpperInvariant(), ReservedOutboundNamesUpper));
 
         // 3. LocalRulesEngine wildcards, IPv6 CIDR, invalid CIDR rejection, YAML header filtering
         var validRule = LocalRulesEngine.ValidateAndNormalize(new LocalRuleRecord
@@ -1679,7 +1682,7 @@ public sealed class ParsersAndConverterTests : IDisposable
         Assert.Equal("none", localNodes[1].PacketEncoding);
 
         // Also cover remaining UI uTLS fingerprint options (chrome, ios, random, randomized)
-        var extraFpNodes = new[] { "chrome", "ios", "random", "randomized" }
+        var extraFpNodes = ExtraUtlsFingerprints
             .Select(fp => new ProxyNode
             {
                 Name = $"Local-FP-{fp}",
@@ -2094,7 +2097,7 @@ public sealed class ParsersAndConverterTests : IDisposable
             """;
         var umParsed = ClashYamlParser.Parse(umYaml);
         Assert.Equal(7, umParsed.Nodes.Count);
-        Assert.Equal(new string?[] { "stream", "h2", "native", "auto", "tcp", "invalid-mode", "native" },
+        Assert.Equal(ExpectedHaloUdpRelayModes,
             umParsed.Nodes.Select(n => n.UdpRelayMode).ToArray());
         Assert.Equal(["stream", "stream", "quic", "auto", "stream"],
             umParsed.Nodes.Take(5).Select(ProxyProtocolCatalog.ExtractHaloUdpRelayMode).ToList());

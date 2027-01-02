@@ -216,7 +216,10 @@ internal sealed class PooledBufferWriter<T> : IBufferWriter<T>, IDisposable wher
         var newSize = Math.Max((long)buf.Length * 2, (long)_index + sizeHint);
         if (newSize > Array.MaxLength) {
             var minNeeded = (long)_index + sizeHint;
+            // Matches BCL ArrayBufferWriter<T> contract when capacity exceeds Array.MaxLength.
+#pragma warning disable CA2201
             if (minNeeded > Array.MaxLength) throw new OutOfMemoryException();
+#pragma warning restore CA2201
             newSize = Array.MaxLength;
         }
         var cap = (int)newSize;

@@ -260,7 +260,7 @@ public sealed partial class ComprehensiveAuditRegressionTests : IDisposable
                     Password = "secret",
                     RawProxy = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
                     {
-                        ["idle-session-check-interval"] = JsonDocument.Parse("\"30s\"").RootElement.Clone()
+                        ["idle-session-check-interval"] = JsonElement.Parse("\"30s\"")
                     }
                 }
             ],

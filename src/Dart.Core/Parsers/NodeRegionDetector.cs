@@ -95,7 +95,7 @@ public static class NodeRegionDetector {
                     if (fc < 0x80 && char.IsAsciiLetterLower(fc)) NonAsciiAsciiLetterMask |= 1u << (fc - 'a');
                     NonAsciiFirstBloom[(fc & 4095) >> 6] |= 1UL << (fc & 63);
                     Add(nonAscii, fc, new(a, regions[rank].Code, rank));
-                } else if (a.IndexOf(' ') >= 0) Add(multiByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
+                } else if (a.Contains(' ')) Add(multiByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));
                 else if (wordsSeen.Add(a)) {
                     if (a.Length < minW) minW = a.Length;
                     Add(wordsByP2, A2Idx(a[0], a[1]), new(a, regions[rank].Code, rank));

@@ -119,8 +119,12 @@ public static partial class TunAdapterService {
     public static bool HasActiveTunInterface() => Try(static () =>
         Nic.GetAllNetworkInterfaces().Any(static n => n.OperationalStatus == OperationalStatus.Up && IsDartTunAdapter(n)));
 
-    public static Guid ComputeDeterministicWintunGuid(string deviceName) =>
-        new(MD5.HashData(Utf8.GetBytes("wintun" + deviceName)));
+    public static Guid ComputeDeterministicWintunGuid(string deviceName) {
+        // MD5 is required for protocol compatibility with sing-tun generateGUIDByDeviceName("wintun" + name).
+#pragma warning disable CA5351
+        return new(MD5.HashData(Utf8.GetBytes("wintun" + deviceName)));
+#pragma warning restore CA5351
+    }
 
     public static void FlushDnsAndNotifyBrowsers(bool notifyWinInet = true) {
         Volatile.Write(ref _subnetCache, null);
@@ -601,7 +605,7 @@ public sealed partial class UwpLoopbackService {
             }
         } catch {
         } finally {
-            if (p != 0) W32.NetworkIsolationFreeAppContainers(p);
+            if (p != 0) _ = W32.NetworkIsolationFreeAppContainers(p);
         }
     }
 

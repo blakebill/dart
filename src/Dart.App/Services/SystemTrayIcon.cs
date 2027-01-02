@@ -87,7 +87,7 @@ public sealed partial class SystemTrayIcon : IDisposable {
         var nid = CreateNotifyData(_currentTip, ActiveIconHandle()); _added = W32.Shell_NotifyIconW(W32.NIM_ADD, ref nid);
     }
     public void ApplyTheme(bool isDark) => TryIgnore(() => {
-        W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes();
+        _ = W32.SetPreferredAppMode(isDark ? 2 : 3); W32.FlushMenuThemes();
     });
     private static int GetSmIcon(int m, uint dpi) {
         try { return Clamp(W32.GetSystemMetricsForDpi(m, dpi), 16, 64); } catch { return Clamp(W32.GetSystemMetrics(m), 16, 64); }

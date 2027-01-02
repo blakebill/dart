@@ -139,7 +139,11 @@ public static partial class AppDialogs {
                 Closed = true; TryIgnore(_cts.Cancel);
                 if (_ops.Count > 0) {
                     var allOps = Task.WhenAll(_ops);
-                    if (!allOps.IsCompleted) await Task.WhenAny(allOps, Task.Delay(1500));
+                    if (!allOps.IsCompleted) {
+                        using var delayCts = new CancellationTokenSource();
+                        await Task.WhenAny(allOps, Task.Delay(1500, delayCts.Token));
+                        delayCts.Cancel();
+                    }
                     if (allOps.IsCompleted) { _ = allOps.Exception; } else {
                         _deferCtsDispose = true;
                         _ = allOps.ContinueWith(static (t, state) => {

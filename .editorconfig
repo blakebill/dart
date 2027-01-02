@@ -54,6 +54,18 @@ csharp_style_pattern_matching_over_as_with_null_check = true:suggestion
 dotnet_style_null_propagation = true:suggestion
 dotnet_style_coalesce_expression = true:suggestion
 
+# Public-library Framework Design Guideline rules inapplicable to internal desktop app & xUnit suite
+dotnet_diagnostic.CA1001.severity = none
+dotnet_diagnostic.CA1051.severity = none
+dotnet_diagnostic.CA1068.severity = none
+dotnet_diagnostic.CA1305.severity = none
+dotnet_diagnostic.CA1707.severity = none
+dotnet_diagnostic.CA1711.severity = none
+dotnet_diagnostic.CA1720.severity = none
+dotnet_diagnostic.CA1725.severity = none
+dotnet_diagnostic.CA1822.severity = none
+dotnet_diagnostic.CA1859.severity = none
+
 [tests/**/*.cs]
 # Existing test files use Allman brace placement
 csharp_new_line_before_open_brace = all

@@ -38,6 +38,9 @@ public sealed partial class ToolboxService(
     internal Func<int, CancellationToken, Task<(bool Open, long Ms)>>? ProbePortOverrideForTest { get; set; }
     internal Func<string, CancellationToken, Task<DnsProbeItem>>? ProbeSystemDnsOverrideForTest { get; set; }
     internal Func<int, CancellationToken, Task<(string? Ip, long Ms, string? Error)>>? ProbeEgressIpOverrideForTest { get; set; }
+    internal Func<string, CancellationToken, Task<IPAddress[]>>? ResolveHostAddressesOverrideForTest { get; set; }
+    private readonly record struct FallbackDnsResult(
+        List<string>? Addresses, List<uint>? V4, List<UInt128>? V6, bool FakeIpFiltered, string? DnsError);
     private volatile CompiledRuleIndex? _cachedRuleIndex;
     internal Func<bool>? IsCoreRunningOverride { get; set; }
     private bool IsCoreRunning => IsCoreRunningOverride?.Invoke() ?? core.IsRunning;
@@ -84,9 +87,47 @@ public sealed partial class ToolboxService(
         };
     }
 
+    private async Task<FallbackDnsResult> ResolveFallbackDnsAsync(string host, bool coreRunning, CancellationToken ct) {
+        List<string> addrs = []; List<uint>? v4 = null; List<UInt128>? v6 = null;
+        var fakeIpFiltered = false; string? dnsErr = null;
+        void AddIp(IPAddress ip) {
+            if (IsFakeIpAddress(ip)) { fakeIpFiltered = true; return; }
+            var s = ip.ToString(); if (addrs.Contains(s, ScOrd)) return; addrs.Add(s);
+            Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
+            if (w == 4) (v4 ??= []).Add(Bp.ReadUInt32BigEndian(b));
+            else if (w == 16) (v6 ??= []).Add(Bp.ReadUInt128BigEndian(b));
+        }
+        try {
+            using var cts = TimeoutCts(5000, ct);
+            var resolved = ResolveHostAddressesOverrideForTest is { } dnsOv
+                ? await CA(dnsOv(host, cts.Token))
+                : await CA(Dns.GetHostAddressesAsync(host, cts.Token));
+            foreach (var r in resolved) AddIp(r);
+        } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+            throw;
+        } catch (Exception ex) {
+            dnsErr = ex.Message;
+        }
+        if (fakeIpFiltered && addrs.Count == 0 && coreRunning) {
+            var dnsSnap = await CA(TryAsync(() => api.GetDnsRecordsAsync(ct)));
+            ct.ThrowIfCancellationRequested();
+            if (dnsSnap?.Records is { Count: > 0 } recs) {
+                for (var i = recs.Count - 1; i >= 0; i--) {
+                    if (!EqIc(recs[i].Domain.TrimEnd('.'), host.TrimEnd('.'))
+                        || DnsRecordItem.ClassifySource(recs[i].Source) == "fake-ip") continue;
+                    foreach (var ans in recs[i].Answers)
+                        if (IPAddress.TryParse(ans, out var realIp) && !IsFakeIpAddress(realIp)) AddIp(realIp);
+                    if (addrs.Count > 0) break;
+                }
+            }
+        }
+        return new(addrs, v4, v6, fakeIpFiltered, dnsErr);
+    }
+
     public async Task<RouteInspectResult> InspectRouteAsync(
         string rawTarget, CancellationToken ct = default, string? network = null,
         string? processName = null, bool resolveDns = true) {
+        ct.ThrowIfCancellationRequested();
         var (host, port, ipVer) = NormalizeTarget(rawTarget);
         var normNet = Blank(network) ? "tcp" : network.Trim().ToLowerInvariant();
         var normProc = Blank(processName) ? null : Path.GetFileName(processName.Trim());
@@ -114,38 +155,56 @@ public sealed partial class ToolboxService(
                 };
             }
         }
+        ct.ThrowIfCancellationRequested();
+        var (coreRunning, dnsSkipped) = (IsCoreRunning, ipVer.HasValue || !resolveDns);
         List<string> addrs = []; List<uint>? v4 = null; List<UInt128>? v6 = null;
         uint sV4 = 0; UInt128 sV6 = 0; bool hasV4 = false, hasV6 = false, fakeIpFiltered = false; string? dnsErr = null;
-        void AddIp(IPAddress ip, bool single) {
-            if (!single && IsFakeIpAddress(ip)) { fakeIpFiltered = true; return; }
-            var s = ip.ToString(); if (!single && addrs.Contains(s, ScOrd)) return; addrs.Add(s);
-            Span<byte> b = stackalloc byte[16]; if (!ip.TryWriteBytes(b, out var w)) return;
-            if (w == 4) { var val = Bp.ReadUInt32BigEndian(b); if (single) (sV4, hasV4) = (val, true); else (v4 ??= []).Add(val); } else if (w == 16) { var val = Bp.ReadUInt128BigEndian(b); if (single) (sV6, hasV6) = (val, true); else (v6 ??= []).Add(val); }
-        }
-        if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) AddIp(directIp, true);
-        else if (!ipVer.HasValue && resolveDns) {
-            dnsErr = await CA(RunTimedAsync<string?>(5000, ct, async (t, _) => {
-                foreach (var r in await CA(Dns.GetHostAddressesAsync(host, t))) AddIp(r, false); return null;
-            }, static (ex, _) => ex.Message));
-            if (fakeIpFiltered && addrs.Count == 0 && IsCoreRunning) {
-                var dnsSnap = await CA(TryAsync(() => api.GetDnsRecordsAsync(ct)));
-                if (dnsSnap?.Records is { Count: > 0 } recs) {
-                    for (var i = recs.Count - 1; i >= 0; i--) {
-                        if (!EqIc(recs[i].Domain.TrimEnd('.'), host.TrimEnd('.'))
-                            || DnsRecordItem.ClassifySource(recs[i].Source) == "fake-ip") continue;
-                        foreach (var ans in recs[i].Answers)
-                            if (IPAddress.TryParse(ans, out var realIp) && !IsFakeIpAddress(realIp)) AddIp(realIp, false);
-                        if (addrs.Count > 0) break;
-                    }
-                }
+        if (ipVer.HasValue && IPAddress.TryParse(host, out var directIp)) {
+            addrs.Add(directIp.ToString());
+            Span<byte> b = stackalloc byte[16];
+            if (directIp.TryWriteBytes(b, out var w)) {
+                if (w == 4) (sV4, hasV4) = (Bp.ReadUInt32BigEndian(b), true);
+                else if (w == 16) (sV6, hasV6) = (Bp.ReadUInt128BigEndian(b), true);
             }
         }
-        var (live, dnsSkipped) = (IsCoreRunning, ipVer.HasValue || !resolveDns); AppSettings? settings = null;
+        FallbackDnsResult dnsResData = default;
+        ClashConfigsResponse? cfgResp = null;
+        List<ClashRuleItem>? fetchedRules = null;
+        Dictionary<string, ClashProxyState>? allProxies = null;
+        if (!dnsSkipped || coreRunning) {
+            var dnsTask = !dnsSkipped
+                ? ResolveFallbackDnsAsync(host, coreRunning, ct)
+                : Task.FromResult(default(FallbackDnsResult));
+            var configsTask = coreRunning
+                ? TryAsync(() => api.GetConfigsAsync(4000, ct))
+                : Task.FromResult<ClashConfigsResponse?>(null);
+            var rulesTask = coreRunning
+                ? TryAsync(() => api.GetLiveRulesAsync(ct))
+                : Task.FromResult<List<ClashRuleItem>?>(null);
+            var proxiesTask = coreRunning
+                ? TryAsync(() => api.GetAllProxyStatesAsync(ct))
+                : Task.FromResult<Dictionary<string, ClashProxyState>?>(null);
+            await CA(Task.WhenAll(dnsTask, configsTask, rulesTask, proxiesTask));
+            ct.ThrowIfCancellationRequested();
+            dnsResData = dnsTask.Result;
+            cfgResp = configsTask.Result;
+            fetchedRules = rulesTask.Result;
+            allProxies = proxiesTask.Result;
+        }
+        if (!dnsSkipped) {
+            if (dnsResData.Addresses is { Count: > 0 }) addrs = dnsResData.Addresses;
+            v4 = dnsResData.V4;
+            v6 = dnsResData.V6;
+            fakeIpFiltered = dnsResData.FakeIpFiltered;
+            dnsErr = dnsResData.DnsError;
+        }
+        var live = coreRunning; AppSettings? settings = null;
         var mode = !live && dnsSkipped ? store.CurrentClashMode : (settings = store.GetSettings()).ClashMode;
         List<ClashRuleItem>? liveRules = null;
         if (live) {
-            if ((await CA(TryAsync(() => api.GetConfigsAsync(4000, ct))))?.Mode is { Length: > 0 } m) mode = m.ToLowerInvariant();
-            if ((liveRules = await CA(api.GetLiveRulesAsync(ct))).Count == 0) (liveRules, live) = (null, false);
+            if (cfgResp?.Mode is { Length: > 0 } m) mode = m.ToLowerInvariant();
+            if (fetchedRules is { Count: > 0 }) liveRules = fetchedRules;
+            else live = false;
         }
         var unresolved = 0;
         var matched = mode switch {
@@ -178,10 +237,11 @@ public sealed partial class ToolboxService(
             (matched, unresolved) = EvalSync();
         }
         List<string> chain = [matched.Target];
-        if (IsCoreRunning) {
-            var all = await CA(api.GetAllProxyStatesAsync(ct));
+        if (coreRunning) {
+            var all = allProxies;
             for (var hop = 0; hop < 8 && chain[^1] is not ("DIRECT" or "REJECT") and var cur; hop++) {
-                var grp = all != null ? all.GetValueOrDefault(cur) : await CA(api.GetProxyGroupAsync(cur, ct));
+                var grp = all != null ? all.GetValueOrDefault(cur) : await CA(TryAsync(() => api.GetProxyGroupAsync(cur, ct)));
+                ct.ThrowIfCancellationRequested();
                 if (grp == null) break;
                 if (grp.Type.Equals("Relay", StringComparison.OrdinalIgnoreCase) && grp.All is { Count: > 0 }) {
                     if (grp.All[^1].StartsWith(Ccb.InternalDialPrefix, StringComparison.Ordinal) && chain.Count > 1) chain.RemoveAt(chain.Count - 1);

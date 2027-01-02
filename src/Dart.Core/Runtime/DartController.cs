@@ -285,11 +285,27 @@ public sealed partial class DartController : IDisposable, IControlPipeHost {
 
     public async Task<RouteInspectResult> ExplainRouteWithSmartAsync(
         string rawTarget, string? network = null, string? processName = null, bool resolveDns = true, CancellationToken ct = default) {
-        var r = await CA(Toolbox.InspectRouteAsync(rawTarget, ct, network, processName, resolveDns));
+        ct.ThrowIfCancellationRequested();
+        RouteInspectResult r;
+        SmartInspectResponse? snap;
+        var coreRunning = IsCoreRunning;
+        var cachedSnap = coreRunning ? PeekSmartInspect() : null;
+        if (coreRunning && cachedSnap == null) {
+            var inspectTask = Toolbox.InspectRouteAsync(rawTarget, ct, network, processName, resolveDns);
+            var smartTask = TryAsync(() => GetSmartInspectAsync(32, ct));
+            await CA(Task.WhenAll(inspectTask, smartTask));
+            ct.ThrowIfCancellationRequested();
+            r = inspectTask.Result;
+            snap = smartTask.Result;
+        } else {
+            r = await CA(Toolbox.InspectRouteAsync(rawTarget, ct, network, processName, resolveDns));
+            if (!coreRunning && !IsCoreRunning) return r;
+            snap = cachedSnap ?? PeekSmartInspect();
+        }
         var s = Cfg;
         var smartHit = r.Chain.Contains(GSmart, ScOrd) || Eq(r.FinalOutbound, GSmart);
         if (!IsCoreRunning) return r;
-        var snap = PeekSmartInspect() ?? (smartHit ? await CA(TryAsync(() => GetSmartInspectAsync(32, ct))) : null);
+        snap ??= PeekSmartInspect();
         if (snap != null && smartHit) {
             r.SmartMode = snap.Mode;
             var hostNorm = r.Host.Trim().TrimEnd('.');

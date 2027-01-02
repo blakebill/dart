@@ -1412,4 +1412,427 @@ public sealed class LocalApiLatencyAndConcurrencyTests : IDisposable
         Assert.True(sw.ElapsedMilliseconds < simulatedDelayMs * 2 - 40,
             $"Expected parallel execution (~{simulatedDelayMs}ms, <{simulatedDelayMs * 2 - 40}ms vs ~{simulatedDelayMs * 2}ms sequential), got {sw.ElapsedMilliseconds}ms");
     }
+
+    [Fact]
+    public async Task InspectRouteAsync_Fallback_ExecutesDnsConfigsRulesAndProxiesConcurrently_AndFastPathStaysSingleCall()
+    {
+        // Part 1: Kernel dry-run fast path makes only POST /fletch/route/explain and never fires fallback endpoints
+        using var fastHandler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"matched_rule":"DOMAIN,fast.test,HK-01","rule_type":"DOMAIN","payload":"fast.test","chain":["🚀 Proxy","HK-01"],"final_outbound":"HK-01","resolved_ips":["1.2.3.4"],"confidence":"exact"}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+        using var fastCtrl = CreateController("route-fast-path", fastHandler, running: true);
+        var dnsCalledOnFastPath = 0;
+        fastCtrl.Toolbox.ResolveHostAddressesOverrideForTest = (_, _) =>
+        {
+            Interlocked.Increment(ref dnsCalledOnFastPath);
+            return Task.FromResult(new[] { IPAddress.Parse("1.2.3.4") });
+        };
+
+        var fastRes = await fastCtrl.Toolbox.InspectRouteAsync("fast.test:443");
+        Assert.Equal("fletch-kernel", fastRes.Source);
+        Assert.Equal("HK-01", fastRes.FinalOutbound);
+        Assert.Equal(["POST /fletch/route/explain"], fastHandler.Requests);
+        Assert.Equal(0, Volatile.Read(ref dnsCalledOnFastPath));
+
+        // Part 2: Fallback path overlaps DNS lookup, GET /configs, GET /rules, and GET /proxies concurrently
+        var arrived = new HashSet<string>(StringComparer.Ordinal);
+        var gate = new Lock();
+        var allArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const int requiredParties = 4;
+
+        async Task ArriveAndWaitAsync(string party, CancellationToken ct)
+        {
+            lock (gate)
+            {
+                arrived.Add(party);
+                if (arrived.Count >= requiredParties) allArrived.TrySetResult();
+            }
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(1500);
+            await allArrived.Task.WaitAsync(timeoutCts.Token);
+        }
+
+        using var fallbackHandler = new RecordingClashHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (path is "/configs" or "/rules" or "/proxies")
+                await ArriveAndWaitAsync($"{req.Method.Method} {path}", ct);
+            if (path == "/rules")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"rules":[{"type":"IP-CIDR","payload":"93.184.216.0/24","proxy":"🚀 Proxy"},{"type":"MATCH","payload":"","proxy":"DIRECT"}]}""",
+                        Encoding.UTF8, "application/json")
+                };
+            }
+            return RecordingClashHandler.DefaultResponse(req.Method, path);
+        });
+        using var fallbackCtrl = CreateController("route-fallback-barrier", fallbackHandler, running: true);
+        fallbackCtrl.Toolbox.ResolveHostAddressesOverrideForTest = async (_, ct) =>
+        {
+            await ArriveAndWaitAsync("DNS", ct);
+            return [IPAddress.Parse("93.184.216.34")];
+        };
+
+        var res = await fallbackCtrl.Toolbox.InspectRouteAsync("example.org:443");
+
+        Assert.True(allArrived.Task.IsCompletedSuccessfully);
+        Assert.Equal("live", res.Source);
+        Assert.Equal("IP-CIDR", res.MatchedType);
+        Assert.Equal("93.184.216.0/24", res.MatchedPayload);
+        Assert.Equal(["93.184.216.34"], res.Addresses);
+        Assert.Equal(["🚀 Proxy", "♻️ Auto", "HK-01"], res.Chain);
+        Assert.Equal("HK-01", res.FinalOutbound);
+        Assert.Equal("exact", res.Confidence);
+        Assert.Null(res.DnsError);
+        Assert.False(res.FakeIpFiltered);
+    }
+
+    [Fact]
+    public async Task ExplainRouteWithSmartAsync_ColdCache_OverlapsInspectRouteAndSmartInspectConcurrently()
+    {
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        using var barrier = new ConcurrencyBarrierHandler(
+            ["POST /fletch/route/explain", $"GET {smartPath}"],
+            customResponder: (req, _) =>
+            {
+                var path = req.RequestUri?.AbsolutePath ?? "";
+                if (path == "/fletch/route/explain")
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            """{"matched_rule":"DOMAIN,smart.test,🧠 Smart","rule_type":"DOMAIN","payload":"smart.test","chain":["🚀 Proxy","🧠 Smart"],"final_outbound":"🧠 Smart","resolved_ips":["1.1.1.1"],"confidence":"exact"}""",
+                            Encoding.UTF8, "application/json")
+                    });
+                }
+                if (path == smartPath)
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(
+                            """{"group":"🧠 Smart","mode":"latency","members":[{"tag":"HK-01","alive":true,"ewmaRttMs":24.5,"jitterMs":3.1,"samples":8}],"buckets":[{"bucket":"smart.test","selected":"HK-01","network":"tcp"}],"decisions":[{"sequence":1,"bucket":"smart.test","selected":"HK-01","reason":"hedged_win"}]}""",
+                            Encoding.UTF8, "application/json")
+                    });
+                }
+                return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+            });
+
+        using var ctrl = CreateController("route-smart-overlap", barrier, running: true);
+        ctrl.Store.UpdateSettings(s => s.Language = "en");
+        Assert.Null(ctrl.PeekSmartInspect());
+
+        var res = await ctrl.ExplainRouteWithSmartAsync("smart.test:443");
+
+        Assert.True(barrier.BarrierMet);
+        Assert.Equal("fletch-kernel", res.Source);
+        Assert.Equal("latency", res.SmartMode);
+        Assert.Equal("smart.test", res.SmartBucket);
+        Assert.Equal("Parallel race winner", res.SmartReason);
+        Assert.Equal(["🚀 Proxy", AppConstants.SmartGroup, "HK-01"], res.Chain);
+        Assert.Equal("HK-01", res.FinalOutbound);
+        Assert.Equal(24.5, res.SmartEwmaRttMs);
+
+        // Warm Smart cache must NOT trigger another /smart request, and non-Smart routes must NOT receive SmartMode/Bucket/Reason
+        using var warmHandler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"matched_rule":"DOMAIN,direct.test,DIRECT","rule_type":"DOMAIN","payload":"direct.test","chain":["DIRECT"],"final_outbound":"DIRECT","resolved_ips":["8.8.8.8"],"confidence":"exact"}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+        ctrl.Api.ReplaceHttpHandlerForTest(warmHandler, disposeHandler: false);
+
+        var directRes = await ctrl.ExplainRouteWithSmartAsync("direct.test:443");
+        Assert.Equal("DIRECT", directRes.FinalOutbound);
+        Assert.Null(directRes.SmartMode);
+        Assert.Null(directRes.SmartBucket);
+        Assert.Null(directRes.SmartReason);
+        Assert.Equal(0, warmHandler.CountPath(smartPath));
+    }
+
+    [Theory]
+    [InlineData("configs")]
+    [InlineData("proxies")]
+    [InlineData("dns")]
+    [InlineData("smart")]
+    public async Task ExplainRouteWithSmartAsync_Fallback_IsolatesIndividualFailuresAndPreservesConfidence(string failingBranch)
+    {
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        var proxyGroupPath = $"/proxies/{Uri.EscapeDataString(AppConstants.ProxyGroup)}";
+        var autoGroupPath = $"/proxies/{Uri.EscapeDataString(AppConstants.AutoGroup)}";
+
+        using var handler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (failingBranch == "configs" && path == "/configs")
+                throw new HttpRequestException("Simulated /configs failure");
+            if (failingBranch == "proxies" && path == "/proxies")
+                throw new HttpRequestException("Simulated /proxies failure");
+            if (failingBranch == "smart" && path == smartPath)
+                throw new HttpRequestException("Simulated /smart failure");
+            if (path == "/rules")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"rules":[{"type":"DOMAIN","payload":"iso.test","proxy":"🚀 Proxy"},{"type":"MATCH","payload":"","proxy":"DIRECT"}]}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            if (path == proxyGroupPath)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"name":"🚀 Proxy","type":"Selector","now":"♻️ Auto"}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            if (path == autoGroupPath)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"name":"♻️ Auto","type":"URLTest","now":"HK-01"}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+
+        using var ctrl = CreateController($"route-fault-{failingBranch}", handler, running: true);
+        ctrl.Toolbox.ResolveHostAddressesOverrideForTest = (_, _) =>
+            failingBranch == "dns"
+                ? Task.FromException<IPAddress[]>(new InvalidOperationException("Simulated DNS failure"))
+                : Task.FromResult(new[] { IPAddress.Parse("93.184.216.34") });
+
+        var res = await ctrl.ExplainRouteWithSmartAsync("iso.test:443");
+
+        Assert.Equal("live", res.Source);
+        Assert.Equal("DOMAIN", res.MatchedType);
+        Assert.Equal("iso.test", res.MatchedPayload);
+        Assert.Equal(["🚀 Proxy", "♻️ Auto", "HK-01"], res.Chain);
+        Assert.Equal("HK-01", res.FinalOutbound);
+        if (failingBranch == "dns")
+        {
+            Assert.Equal("Simulated DNS failure", res.DnsError);
+            Assert.Equal("estimated", res.Confidence);
+            Assert.Empty(res.Addresses);
+        }
+        else
+        {
+            Assert.Null(res.DnsError);
+            Assert.Equal("exact", res.Confidence);
+            Assert.Equal(["93.184.216.34"], res.Addresses);
+        }
+        if (failingBranch == "proxies")
+        {
+            Assert.Equal(1, handler.CountPath(proxyGroupPath));
+            Assert.Equal(1, handler.CountPath(autoGroupPath));
+        }
+        else
+        {
+            Assert.Equal(0, handler.CountPath(proxyGroupPath));
+        }
+    }
+
+    [Fact]
+    public async Task InspectRouteAsync_Fallback_FakeIpTriggersDnsRecordsLookupInsideDnsBranch()
+    {
+        using var handler = new RecordingClashHandler((req, _) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            if (path == "/fletch/dns/records")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"records":[{"domain":"fake.test","source":"upstream","answers":["203.0.113.9"]}]}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            if (path == "/rules")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"rules":[{"type":"IP-CIDR","payload":"203.0.113.0/24","proxy":"HK-01"},{"type":"MATCH","payload":"","proxy":"DIRECT"}]}""",
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(RecordingClashHandler.DefaultResponse(req.Method, path));
+        });
+
+        using var ctrl = CreateController("route-fakeip-fallback", handler, running: true);
+        ctrl.Toolbox.ResolveHostAddressesOverrideForTest = (_, _) =>
+            Task.FromResult(new[] { IPAddress.Parse("198.18.0.42") });
+
+        var res = await ctrl.Toolbox.InspectRouteAsync("fake.test:443");
+
+        Assert.True(res.FakeIpFiltered);
+        Assert.Equal(["203.0.113.9"], res.Addresses);
+        Assert.Equal("IP-CIDR", res.MatchedType);
+        Assert.Equal("HK-01", res.FinalOutbound);
+        Assert.Equal("exact", res.Confidence);
+        Assert.Equal(1, handler.CountPath("/fletch/dns/records"));
+    }
+
+    [Fact]
+    public async Task InspectRouteAsync_And_ExplainRouteWithSmartAsync_RespectCancellationToken()
+    {
+        // 1. Pre-canceled token makes zero HTTP or DNS calls
+        using var preCanceledHandler = new RecordingClashHandler();
+        using var preCanceledCtrl = CreateController("route-precancel", preCanceledHandler, running: true);
+        var dnsInvoked = 0;
+        preCanceledCtrl.Toolbox.ResolveHostAddressesOverrideForTest = (_, _) =>
+        {
+            Interlocked.Increment(ref dnsInvoked);
+            return Task.FromResult(new[] { IPAddress.Parse("1.1.1.1") });
+        };
+        using var alreadyCanceled = new CancellationTokenSource();
+        alreadyCanceled.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            preCanceledCtrl.Toolbox.InspectRouteAsync("cancel.test:443", alreadyCanceled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            preCanceledCtrl.ExplainRouteWithSmartAsync("cancel.test:443", ct: alreadyCanceled.Token));
+        Assert.Empty(preCanceledHandler.Requests);
+        Assert.Equal(0, Volatile.Read(ref dnsInvoked));
+
+        // 2. In-flight cancellation aborts all concurrent fallback and Smart branches cleanly
+        var canceledBranches = 0;
+        using var inflightHandler = new RecordingClashHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            try
+            {
+                await Task.Delay(5000, ct);
+                return RecordingClashHandler.DefaultResponse(req.Method, path);
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref canceledBranches);
+                throw;
+            }
+        });
+        using var inflightCtrl = CreateController("route-inflight-cancel", inflightHandler, running: true);
+        inflightCtrl.Toolbox.ResolveHostAddressesOverrideForTest = async (_, ct) =>
+        {
+            try
+            {
+                await Task.Delay(5000, ct);
+                return [IPAddress.Parse("1.1.1.1")];
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Increment(ref canceledBranches);
+                throw;
+            }
+        };
+        using var cts = new CancellationTokenSource(120);
+
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            inflightCtrl.ExplainRouteWithSmartAsync("cancel.test:443", ct: cts.Token));
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1500, $"Expected fast cancellation, got {sw.ElapsedMilliseconds}ms");
+        // Expect DNS + /configs + /rules + /proxies + /smart = 5 concurrent branches canceled
+        Assert.Equal(5, Volatile.Read(ref canceledBranches));
+    }
+
+    [Fact]
+    public async Task ExplainRouteWithSmartAsync_Fallback_SimulatedLatency_CompletesInParallelBudget()
+    {
+        const int simulatedDelayMs = 200;
+        var smartPath = $"/proxies/{Uri.EscapeDataString(AppConstants.SmartGroup)}/smart";
+        HashSet<string> delayedPaths = new(StringComparer.Ordinal)
+        {
+            "/configs",
+            "/rules",
+            "/proxies",
+            smartPath
+        };
+
+        using var handler = new RecordingClashHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (path == "/fletch/route/explain")
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if (delayedPaths.Contains(path))
+                await Task.Delay(simulatedDelayMs, ct);
+            if (path == "/rules")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"rules":[{"type":"DOMAIN","payload":"bench.test","proxy":"🧠 Smart"},{"type":"MATCH","payload":"","proxy":"DIRECT"}]}""",
+                        Encoding.UTF8, "application/json")
+                };
+            }
+            if (path == smartPath)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"group":"🧠 Smart","mode":"balanced","buckets":[{"bucket":"bench.test","selected":"HK-01","network":"tcp"}],"decisions":[{"sequence":1,"bucket":"bench.test","selected":"HK-01","reason":"best_score"}]}""",
+                        Encoding.UTF8, "application/json")
+                };
+            }
+            return RecordingClashHandler.DefaultResponse(req.Method, path);
+        });
+
+        using var ctrl = CreateController("route-fallback-bench", handler, running: true);
+        ctrl.Toolbox.ResolveHostAddressesOverrideForTest = async (_, ct) =>
+        {
+            await Task.Delay(simulatedDelayMs, ct);
+            return [IPAddress.Parse("93.184.216.34")];
+        };
+
+        var sw = Stopwatch.StartNew();
+        var res = await ctrl.ExplainRouteWithSmartAsync("bench.test:443");
+        sw.Stop();
+
+        Assert.Equal("live", res.Source);
+        Assert.Equal("DOMAIN", res.MatchedType);
+        Assert.Equal("bench.test", res.SmartBucket);
+        Assert.Equal("balanced", res.SmartMode);
+        Assert.Equal([AppConstants.SmartGroup, "HK-01"], res.Chain);
+        Assert.Equal("HK-01", res.FinalOutbound);
+        Assert.Equal(["93.184.216.34"], res.Addresses);
+        Assert.Equal("exact", res.Confidence);
+
+        // Sequential execution of 5 x 200ms endpoints (DNS, /configs, /rules, /proxies, /smart) takes ~1000ms;
+        // parallel execution should complete near single-endpoint latency (~200ms, well under 700ms).
+        Assert.True(sw.ElapsedMilliseconds < 700,
+            $"Expected parallel execution (~{simulatedDelayMs}ms, <700ms vs ~{simulatedDelayMs * 5}ms sequential), got {sw.ElapsedMilliseconds}ms");
+    }
 }

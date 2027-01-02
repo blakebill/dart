@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Dart.Core.Parsers;
+using Dart.Core.SystemIntegration;
 using Microsoft.UI.Xaml;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
@@ -17,8 +18,6 @@ internal static partial class QrCodeCaptureService {
     private const int SmCxVirtualScreen = 78;
     private const int SmCyVirtualScreen = 79;
     private const int SwMinimize = 6;
-    private const int SwRestore = 9;
-    private const uint MonitorDefaultToNearest = 2;
     private const int Halftone = 4;
     private const uint SrcCopy = 0x00CC0020;
     private const uint CaptureBlt = 0x40000000;
@@ -27,14 +26,6 @@ internal static partial class QrCodeCaptureService {
     private const int WindowHideDelayMs = 220;
 
     private static readonly string[] ImageExtensions = [".png", ".jpg", ".jpeg", ".bmp"];
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct BITMAPINFOHEADER {
@@ -57,20 +48,14 @@ internal static partial class QrCodeCaptureService {
         public uint bmiColors;
     }
 
-    [LibraryImport(User32)] private static partial int GetSystemMetrics(int nIndex);
     [LibraryImport(User32)] private static partial nint GetDC(nint hWnd);
     [LibraryImport(User32)] private static partial int ReleaseDC(nint hWnd, nint hDC);
-    [LibraryImport(User32)] private static partial nint MonitorFromWindow(nint hWnd, uint dwFlags);
-    [LibraryImport(User32)][return: MarshalAs(Bool)] private static partial bool IsWindowVisible(nint hWnd);
-    [LibraryImport(User32)][return: MarshalAs(Bool)] private static partial bool IsIconic(nint hWnd);
-    [LibraryImport(User32)][return: MarshalAs(Bool)] private static partial bool ShowWindow(nint hWnd, int nCmdShow);
-    [LibraryImport(User32)][return: MarshalAs(Bool)] private static partial bool SetForegroundWindow(nint hWnd);
     [LibraryImport(User32)]
     [return: MarshalAs(Bool)]
     private static unsafe partial bool EnumDisplayMonitors(
         nint hdc,
         nint lprcClip,
-        delegate* unmanaged[Stdcall]<nint, nint, RECT*, nint, int> lpfnEnum,
+        delegate* unmanaged[Stdcall]<nint, nint, Win32Native.RECT*, nint, int> lpfnEnum,
         nint dwData);
 
     [LibraryImport(Gdi32)] private static partial nint CreateCompatibleDC(nint hdc);
@@ -102,19 +87,19 @@ internal static partial class QrCodeCaptureService {
 
     public static async Task<string?> CaptureScreenAndDecodeAsync(Window? ownerWindow, CancellationToken ct = default) {
         var hwnd = ownerWindow != null ? WindowNative.GetWindowHandle(ownerWindow) : 0;
-        var ownerMonitor = hwnd != 0 ? MonitorFromWindow(hwnd, MonitorDefaultToNearest) : 0;
+        var ownerMonitor = hwnd != 0 ? Win32Native.MonitorFromWindow(hwnd, Win32Native.MONITOR_DEFAULTTONEAREST) : 0;
         var minimizedOwner = false;
 
         void RestoreOwnerWindow() {
             if (!minimizedOwner || hwnd == 0) return;
             minimizedOwner = false;
-            ShowWindow(hwnd, SwRestore);
-            SetForegroundWindow(hwnd);
+            Win32Native.ShowWindow(hwnd, Win32Native.SW_RESTORE);
+            Win32Native.SetForegroundWindow(hwnd);
         }
 
         try {
-            if (hwnd != 0 && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
-                ShowWindow(hwnd, SwMinimize);
+            if (hwnd != 0 && Win32Native.IsWindowVisible(hwnd) && !Win32Native.IsIconic(hwnd)) {
+                Win32Native.ShowWindow(hwnd, SwMinimize);
                 minimizedOwner = true;
                 await Task.Delay(WindowHideDelayMs, ct);
             }
@@ -211,11 +196,11 @@ internal static partial class QrCodeCaptureService {
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static unsafe int EnumMonitorProc(nint hMonitor, nint hdcMonitor, RECT* lprcMonitor, nint dwData) {
+    private static unsafe int EnumMonitorProc(nint hMonitor, nint hdcMonitor, Win32Native.RECT* lprcMonitor, nint dwData) {
         try {
             if (lprcMonitor != null && dwData != 0) {
                 var handle = GCHandle.FromIntPtr(dwData);
-                if (handle.Target is List<(nint Handle, RECT Bounds)> list) {
+                if (handle.Target is List<(nint Handle, Win32Native.RECT Bounds)> list) {
                     var rect = *lprcMonitor;
                     if (rect.Right > rect.Left && rect.Bottom > rect.Top)
                         list.Add((hMonitor, rect));
@@ -227,8 +212,8 @@ internal static partial class QrCodeCaptureService {
         }
     }
 
-    private static unsafe List<RECT> EnumerateMonitors(nint ownerMonitor) {
-        var collected = new List<(nint Handle, RECT Bounds)>();
+    private static unsafe List<Win32Native.RECT> EnumerateMonitors(nint ownerMonitor) {
+        var collected = new List<(nint Handle, Win32Native.RECT Bounds)>();
         var gcHandle = GCHandle.Alloc(collected);
         try {
             EnumDisplayMonitors(0, 0, &EnumMonitorProc, GCHandle.ToIntPtr(gcHandle));
@@ -245,16 +230,16 @@ internal static partial class QrCodeCaptureService {
             }
         }
 
-        var result = new List<RECT>(collected.Count);
+        var result = new List<Win32Native.RECT>(collected.Count);
         foreach (var (_, bounds) in collected) result.Add(bounds);
 
         if (result.Count == 0) {
-            var width = GetSystemMetrics(SmCxVirtualScreen);
-            var height = GetSystemMetrics(SmCyVirtualScreen);
+            var width = Win32Native.GetSystemMetrics(SmCxVirtualScreen);
+            var height = Win32Native.GetSystemMetrics(SmCyVirtualScreen);
             if (width > 0 && height > 0) {
-                var left = GetSystemMetrics(SmXVirtualScreen);
-                var top = GetSystemMetrics(SmYVirtualScreen);
-                result.Add(new RECT { Left = left, Top = top, Right = left + width, Bottom = top + height });
+                var left = Win32Native.GetSystemMetrics(SmXVirtualScreen);
+                var top = Win32Native.GetSystemMetrics(SmYVirtualScreen);
+                result.Add(new Win32Native.RECT { Left = left, Top = top, Right = left + width, Bottom = top + height });
             }
         }
 
@@ -262,7 +247,7 @@ internal static partial class QrCodeCaptureService {
     }
 
     private static unsafe bool TryCaptureMonitorBgra(
-        RECT bounds, out int width, out int height, out byte[]? pixels, out int byteCount) {
+        Win32Native.RECT bounds, out int width, out int height, out byte[]? pixels, out int byteCount) {
         width = 0;
         height = 0;
         pixels = null;

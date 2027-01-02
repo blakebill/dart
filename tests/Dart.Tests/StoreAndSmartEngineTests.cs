@@ -152,8 +152,8 @@ public sealed class StoreAndSmartEngineTests : IDisposable
         Assert.Equal("amd64", UpdateService.GetFletchArch(Architecture.X64));
         Assert.Equal("arm64", UpdateService.GetFletchArch(Architecture.Arm64));
         Assert.Equal(
-            ["Dart-Setup-win-x64-nocore.exe", "Dart-Setup-win-x64.exe", "Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe", "Dart-win-Setup.exe", "Dart.Setup.3.5.0.exe"],
-            UpdateService.GetAppInstallerCandidates(Architecture.X64, "3.5.0", preferNoCore: true));
+            ["Dart-Setup-win-x64-nocore.exe", "Dart-Setup-win-x64.exe", "Dart-win-x64-nocore-Setup.exe", "Dart-win-x64-Setup.exe", "Dart-win-Setup.exe", "Dart.Setup.3.4.0.exe"],
+            UpdateService.GetAppInstallerCandidates(Architecture.X64, "3.4.0", preferNoCore: true));
 
         // Verify jsDelivr v1/packages/gh object-array format AND legacy string-array format
         var v1ObjVersions = UpdateService.ExtractJsDelivrVersions("""
@@ -3036,7 +3036,11 @@ public sealed class StoreAndSmartEngineTests : IDisposable
             Assert.True(insidePaused.Wait(5000));
 
             var blockedWriter = Task.Run(() => store.UpdateSettings(s => s.MixedPort = 10055));
-            Assert.NotSame(blockedWriter, await Task.WhenAny(blockedWriter, Task.Delay(50))); // Writer blocks until lock releases
+            using (var probeCts = new CancellationTokenSource())
+            {
+                Assert.NotSame(blockedWriter, await Task.WhenAny(blockedWriter, Task.Delay(50, probeCts.Token))); // Writer blocks until lock releases
+                probeCts.Cancel();
+            }
 
             insideResume.Set();
             var desiredSnap = await desiredTask.WaitAsync(TimeSpan.FromSeconds(5));

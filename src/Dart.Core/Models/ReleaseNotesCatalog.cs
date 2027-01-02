@@ -15,41 +15,10 @@ public static class ReleaseNotesCatalog {
         new(v, $"Dart Network Control v{v} 更新说明", $"What's New in Dart Network Control v{v}", subZh, subEn, sections);
 
     private static readonly Dictionary<string, ReleaseNotesEntry> Entries = new ReleaseNotesEntry[] {
-        Entry("3.5.0",
-            "打字搜索与切换策略组更跟手，大订阅加载、更新与查分流更快，网络检测和导出日志不再卡窗口，挂托盘休眠更省内存。",
-            "Smoother typing in search and instant policy-group toggles, faster large-profile loading and updates, " +
-            "non-blocking network checks and log exports, and cleaner memory release in tray sleep.",
-            Sec("\uE721", "搜索不卡输入，切换策略组不闪跳", "Smooth Search Typing & Flicker-Free Policy Groups",
-                ("边打字边搜几万条规则也不卡：在节点、分流规则、实时连接和运行日志里连续输入关键词时不再一顿一顿，" +
-                 "筛选放到后台自动完成，清空搜索也能立刻恢复列表。",
-                 "No typing lag across tens of thousands of rules: typing continuously in Nodes, Rules, Connections, " +
-                 "or Logs now filters smoothly in the background and restores the full list right away when cleared."),
-                ("切换策略组原地刷新不闪烁：展开策略组、修改出站节点或切换「强制代理 / 直连 / 阻断」时直接就地更新卡片，" +
-                 "不再整页重新加载或跳动。",
-                 "In-place policy group updates without page jumps: expanding a group, picking an outbound node, " +
-                 "or toggling Proxy / Direct / Reject updates the card right in place without rebuilding the page.")),
-            Sec("\uE945", "大订阅加载更新更快，挂后台更轻巧", "Faster Large Profiles & Lighter Tray Sleep",
-                ("大配置查分流与刷新订阅更省时：大幅加快含大量节点与自定义 DNS 规则的订阅加载及域名去向查询；" +
-                 "更新订阅时自动记住上次成功的拉取方式一步直连，保存历史备份也不耽误其他操作。",
-                 "Quicker DNS routing checks & one-step subscription updates: profiles with many nodes and custom DNS " +
-                 "rules load and answer route lookups much faster, while subscription refreshes remember the working " +
-                 "request format so updates connect on the first try."),
-                ("退到托盘休眠释放内存更干净：最小化隐藏到右下角托盘进入休眠后，旧配置的缓存会随内存回收一并清空，" +
-                 "长时间挂机依旧保持低内存占用。",
-                 "Cleaner memory release in tray sleep: minimizing Dart to the system tray lets old profile caches " +
-                 "clear out completely during sleep, keeping memory usage low all day.")),
-            Sec("\uE9D9", "网络诊断与导出日志不卡界面，更新校验更安心", "Responsive Diagnostics & Stricter Update Checks",
-                ("网络检测和导出诊断包更快、随时可停：点「检测代理网络状态」或导出脱敏日志与诊断包时多项检查同时进行，" +
-                 "自动抹掉密码和订阅链接的过程在后台完成不再卡住窗口，中途关闭或取消也能立刻停下。",
-                 "Faster, non-blocking network checks & exports: running network diagnostics or exporting redacted " +
-                 "logs and diagnostic bundles runs checks in parallel in the background without freezing the window, " +
-                 "and stops promptly if you cancel."),
-                ("安装包命名更统一，内核来源校验更严格：下载页面的安装版与便携版统一按「Dart-Setup / Dart-Portable」清晰归类，一眼找对版本；构建与校验也强制核对官方发布签名，日常升级更安心。",
-                 "Unified package names & stricter official core checks: installers and portable archives now follow a clean Dart-Setup / Dart-Portable naming layout so the right download is easy to spot, while build and update flows enforce official provenance verification."))),
         Entry("3.4.0",
-            "新增二维码扫码导入与生成、全局及单配置覆写、编辑器彩色高亮与一键排版，托盘就能快选节点，超多节点秒开不卡顿。",
+            "新增二维码扫码导入与生成、全局及单配置覆写、彩色高亮配置编辑器与托盘快选节点，大订阅搜索切换更快，任务管理器清晰区分主程序与 TUN 助手。",
             "Import or share via QR codes, customize profiles with overrides, edit YAML with color highlighting " +
-            "and one-click formatting, switch nodes from the tray, and open huge profiles smoothly.",
+            "and tray quick-switch, search huge profiles smoothly, and spot Dart TUN Helper clearly in Task Manager.",
             Sec("\uED14", "二维码导入分享与配置覆写", "QR Code Import, Sharing & Profile Overrides",
                 ("扫码导入与生成二维码：添加节点或订阅时可以直接识别屏幕上的二维码或选择本地图片，" +
                  "也能把现有节点一键生成二维码方便手机扫码。",
@@ -68,15 +37,20 @@ public static class ReleaseNotesCatalog {
                  "左侧菜单精简合并，运行日志也支持一键导出自动抹掉密码的日志文件。",
                  "Handier tray menu & cleaner navigation: switch nodes or policy groups and copy terminal proxy commands " +
                  "right from the tray icon, browse a tidier sidebar, and export logs with passwords automatically removed.")),
-            Sec("\uE945", "大订阅秒开不卡，记住最大化与贴边窗口", "Snappy Large Profiles & Accurate Window Memory",
-                ("几百个节点、几万条规则一样流畅：大幅加快大订阅的切换、搜索、连接数统计和后台自动更新速度，" +
-                 "右键托盘和打开网络设置也不再卡手。",
-                 "Smooth even with hundreds of nodes and tens of thousands of rules: switching large profiles, searching rules, " +
-                 "refreshing connection counts, and opening the tray menu or network settings now respond right away."),
-                ("窗口最大化与分屏位置记得准：修复最大化或贴靠屏幕边缘关闭软件后，下次打开又缩回最小窗口的问题，" +
-                 "高分屏缩放下窗口大小也保持稳定。",
-                 "Remembers maximized and snapped windows properly: reopening Dart after closing it maximized or snapped " +
-                 "to a screen edge now restores your layout instead of shrinking back to the minimum width."))),
+            Sec("\uE945", "大订阅更跟手、记住窗口位置、后台进程更清晰", "Smoother Large Profiles, Window Memory & Clearer Processes",
+                ("边打字边搜几万条规则也不卡，切策略组不闪跳：连续输入搜索放到后台自动筛选，展开或修改策略组直接就地刷新卡片；" +
+                 "大配置加载、查分流与刷新订阅都明显更快。",
+                 "Lag-free search & flicker-free policy groups: typing across tens of thousands of rules filters smoothly in " +
+                 "the background, policy groups update right in place without page jumps, and large profiles load and update faster."),
+                ("记住最大化与分屏位置，退到托盘更省内存：修复最大化或贴靠屏幕边缘关闭后重开缩回最小窗口的问题；" +
+                 "最小化进托盘休眠后会自动清空旧配置缓存，长时间挂机依旧低内存。",
+                 "Accurate maximized/snapped window memory & lighter tray sleep: reopening Dart restores maximized or edge-snapped " +
+                 "layouts properly, while tray sleep clears old profile caches completely to keep memory low all day."),
+                ("网络检测不卡窗口，后台服务与安装包一目了然：网络诊断与导出脱敏包改为后台并行且随时可停；" +
+                 "任务管理器中后台 TUN 服务单独显示为「Dart TUN Helper」不再与主程序混淆，安装包也统一按 Dart-Setup / Dart-Portable 清晰命名。",
+                 "Non-blocking diagnostics, distinct TUN Helper & unified package names: network checks and redacted exports run in " +
+                 "parallel without freezing the UI, Task Manager clearly labels Dart TUN Helper separately from the main app, and " +
+                 "downloads use unified Dart-Setup / Dart-Portable names."))),
         Entry("3.3.0",
             "支持命令行与 AI 助手帮忙查网络，流量图样式更新，挂后台更省内存，窗口缩放更顺手。",
             "Check your network via command line or AI assistants, view a refreshed traffic chart, " +

@@ -21,7 +21,7 @@ Core NuGet dependencies (managed in project files and monitored by `.github/depe
 
 ```text
 Dart.sln
-├─ Directory.Build.props           Shared version (3.5.0), LangVersion=latest, Nullable, Deterministic
+├─ Directory.Build.props           Shared version (3.4.0), LangVersion=latest, Nullable, Deterministic
 ├─ global.json                     Pins .NET 11 SDK
 ├─ dotnet-tools.json               Pins local Velopack CLI (`vpk` 1.2.161)
 ├─ src/Dart.Core/                  AOT-compatible core library (zero UI dependencies)
@@ -124,7 +124,7 @@ Test suites in `tests/Dart.Tests/`:
 ./scripts/build-installer.ps1 -CoreClr
 
 # Override version, pass GitHub token for delta fetch, and skip redundant tests/core fetch (run in PowerShell 7 / pwsh)
-./scripts/build-installer.ps1 -Version 3.5.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
+./scripts/build-installer.ps1 -Version 3.4.0 -SkipTests -SkipFetchCore -GitHubToken $env:GITHUB_TOKEN
 ```
 
 Outputs generated in `release/` (ignored by Git):

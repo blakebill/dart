@@ -555,15 +555,13 @@ public sealed class UiLogicAndRegressionTests
     [Fact]
     public void ReleaseNotesCatalog_BilingualWhatsNewAndFirstLaunchAfterUpdate()
     {
-        // 1. Current app version is 3.5.0; verify effective catalog resolution & bilingual zh/en content
+        // 1. Current app version is 3.4.0; verify effective catalog resolution & bilingual zh/en content
         var curVer = AppConstants.AppVersion;
-        Assert.Equal("3.5.0", curVer);
+        Assert.Equal("3.4.0", curVer);
         Assert.True(ReleaseNotesCatalog.TryGetForVersion(curVer, out var entry));
         Assert.NotNull(entry);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion(curVer, out var effectiveEntry));
         Assert.Equal(curVer, effectiveEntry!.Version);
-        Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.5.9", out var minor35Fallback));
-        Assert.Equal("3.5.0", minor35Fallback!.Version);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.4.9", out var minor34Fallback));
         Assert.Equal("3.4.0", minor34Fallback!.Version);
         Assert.True(ReleaseNotesCatalog.TryGetEffectiveForVersion("3.3.9", out var minor33Fallback));
@@ -592,7 +590,7 @@ public sealed class UiLogicAndRegressionTests
 
         // 1b. Recent releases list exposes the latest 5 prior 3.x entries without legacy 1.x entries
         var recent = ReleaseNotesCatalog.GetRecentEntries(curVer);
-        Assert.Equal(["3.4.0", "3.3.0", "3.2.3", "3.2.2", "3.2.1"], recent.Select(r => r.Version).ToList());
+        Assert.Equal(["3.3.0", "3.2.3", "3.2.2", "3.2.1", "3.2.0"], recent.Select(r => r.Version).ToList());
         foreach (var recentEntry in recent)
         {
             Assert.False(string.IsNullOrWhiteSpace(recentEntry.TitleZh));
@@ -624,12 +622,9 @@ public sealed class UiLogicAndRegressionTests
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.2", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
-        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
         Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: false, out _));
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, null, hadExistingConfig: false, hasPendingUpdateMarker: true, out _));
         Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew(curVer, curVer, hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
-        Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.5.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
-        Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.5.9", "3.5.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.4.9", "3.3.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
         Assert.False(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.4.9", "3.4.0", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
         Assert.True(ReleaseNotesCatalog.TryResolvePendingWhatsNew("3.3.9", "3.2.3", hadExistingConfig: true, hasPendingUpdateMarker: true, out _));
@@ -2636,7 +2631,7 @@ public sealed class UiLogicAndRegressionTests
         var apiCalls = 0;
         var fallbackCalls = 0;
 
-        (List<RuleDisplayItem> Items, bool IsLive) result = default;
+        (List<RuleDisplayItem> Items, bool IsLive) result = ([], false);
         Exception? failure = null;
 
         var uiThread = new Thread(() =>
@@ -2713,7 +2708,7 @@ public sealed class UiLogicAndRegressionTests
             var fallbackWasThreadPool = false;
             var apiCalls = 0;
             var fallbackCalls = 0;
-            (List<RuleDisplayItem> Items, bool IsLive) result = default;
+            (List<RuleDisplayItem> Items, bool IsLive) result = ([], false);
             Exception? failure = null;
 
             var uiThread = new Thread(() =>

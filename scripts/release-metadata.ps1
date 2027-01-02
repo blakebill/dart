@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 param(
     [string]$ReleaseDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "release"),
-    [string]$Version = "3.5.0",
+    [string]$Version = "3.4.0",
     [string]$Arch = "",
     [switch]$NoBundleCore
 )

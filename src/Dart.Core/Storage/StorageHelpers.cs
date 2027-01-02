@@ -86,10 +86,6 @@ public static class FileUtils {
         string targetPath, string content, bool flushToDisk = true, CancellationToken ct = default) =>
         WriteAtomicCoreAsync(targetPath, 65536, content, static (fs, text, token) => WriteUtf8StreamedAsync(fs, text, token), flushToDisk, ct);
 
-    public static Task WriteStreamAtomicAsync(
-        string targetPath, Func<Stream, CancellationToken, Task> writeAction, bool flushToDisk = true, CancellationToken ct = default) =>
-        WriteAtomicCoreAsync(targetPath, 65536, writeAction, static (fs, w, token) => w(fs, token), flushToDisk, ct);
-
     public static Task WriteBytesAtomicAsync(
         string targetPath, ReadOnlyMemory<byte> data, bool flushToDisk = true, CancellationToken ct = default) =>
         WriteAtomicCoreAsync(targetPath, 4096, data, static (fs, b, token) => fs.WriteAsync(b, token).AsTask(), flushToDisk, ct);
@@ -852,31 +848,6 @@ public sealed partial class TransactionJournal(string rootDirectory) {
             } catch (Exception ex) {
                 ioError = SanitizeReason(ex.Message) ?? "Failed to write transaction journal.";
                 return false;
-            }
-        } finally {
-            _gate.Release();
-        }
-    }
-
-    public async Task<(bool Completed, bool NotFoundOrChanged, string? IoError)> TryCompleteVerifiedAsync(
-        string transactionId, string expectedPhase, string? expectedTargetValue, string? expectedTargetRevision,
-        CancellationToken ct = default) {
-        if (string.IsNullOrWhiteSpace(transactionId)) return (false, true, null);
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try {
-            var (ok, doc, readError) = await TryReadDocStrictLockedAsync(ct).ConfigureAwait(false);
-            if (!ok) return (false, false, readError);
-            var rec = FindRecord(doc, transactionId);
-            if (!MatchesExpected(rec, expectedPhase, expectedTargetValue, expectedTargetRevision))
-                return (false, true, null);
-            doc.Records.Remove(rec!);
-            try {
-                await WriteDocLockedAsync(doc, ct).ConfigureAwait(false);
-                return (true, false, null);
-            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
-                throw;
-            } catch (Exception ex) {
-                return (false, false, SanitizeReason(ex.Message) ?? "Failed to write transaction journal.");
             }
         } finally {
             _gate.Release();

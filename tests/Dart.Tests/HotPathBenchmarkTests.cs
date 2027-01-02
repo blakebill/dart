@@ -3985,7 +3985,6 @@ public sealed class HotPathBenchmarkTests : IDisposable
             var sh = ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[i], ch);
             localSlots.Add(new BenchLocalSlot(nodes[i].Id, ch, sh, ShareLinkParser.TryBuildShareLink(nodes[i].Node, out _)));
         }
-        var localStructBase = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1);
         var untouchedLocalSlot = localSlots[nodeCount - 1];
 
         int legacyLocalShareChecks = 0, legacyLocalCardBuilds = 0;
@@ -4007,12 +4006,6 @@ public sealed class HotPathBenchmarkTests : IDisposable
         var afterLocalMs = MeasureMedianMs(() =>
         {
             nodes[0].Enabled = !nodes[0].Enabled;
-            var structHash = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1);
-            if (structHash != localStructBase)
-            {
-                newLocalRebuilds++;
-                return;
-            }
             var updates = 0;
             var checks = 0;
             for (var i = 0; i < nodes.Count; i++)

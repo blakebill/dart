@@ -4070,17 +4070,15 @@ public sealed class UiLogicAndRegressionTests
             });
         }
 
-        var localStructBase = ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1);
         var content0Base = ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[0].Node);
         var state0Base = ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[0], content0Base);
         var content1Base = ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[1].Node);
         var state1Base = ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[1], content1Base);
 
-        // Toggling Enabled + updating UpdatedAt must keep structural hash and content hash identical,
+        // Toggling Enabled + updating UpdatedAt must keep content hash identical,
         // while invalidating only the toggled node's state hash.
         nodes[0].Enabled = false;
         nodes[0].UpdatedAt += 60;
-        Assert.Equal(localStructBase, ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 1));
         Assert.Equal(content0Base, ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[0].Node));
         Assert.NotEqual(state0Base, ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[0]));
         Assert.Equal(content1Base, ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[1].Node));
@@ -4090,11 +4088,6 @@ public sealed class UiLogicAndRegressionTests
         nodes[1].Node.Password = "updated-pw";
         Assert.NotEqual(content1Base, ProfilesRenderHelper.ComputeLocalNodeContentHash(nodes[1].Node));
         Assert.NotEqual(state1Base, ProfilesRenderHelper.ComputeLocalNodeStateHash(nodes[1]));
-
-        // Language, theme, and structural edits invalidate local structural hash
-        Assert.NotEqual(localStructBase, ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: false, themeKey: 1));
-        Assert.NotEqual(localStructBase, ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes, en: true, themeKey: 2));
-        Assert.NotEqual(localStructBase, ProfilesRenderHelper.ComputeLocalNodesStructuralHash(nodes.GetRange(0, 1999), en: true, themeKey: 1));
     }
 
     [Fact]

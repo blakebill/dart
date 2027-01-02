@@ -1137,14 +1137,6 @@ public static class ProfilesRenderHelper {
         return hc.ToHashCode();
     }
 
-    public static int ComputeLocalNodesStructuralHash(
-        IReadOnlyList<CustomNodeRecord> nodes, bool en, int themeKey) {
-        var hc = new HashCode();
-        hc.Add(HashCode.Combine(en, themeKey, nodes.Count));
-        for (var i = 0; i < nodes.Count; i++) hc.Add(nodes[i].Id);
-        return hc.ToHashCode();
-    }
-
     public static int ComputeLocalNodeContentHash(ProxyNode n) {
         var hc = new HashCode();
         hc.Add(HashCode.Combine(n.Name, n.Type, n.Server, n.Port, n.AlterId, n.Tls, n.Udp, n.SkipCertVerify));

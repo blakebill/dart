@@ -52,13 +52,6 @@ public sealed class UpdateService(AppStore store, CoreManager coreManager) {
     private volatile string? _detectedCoreUpdate;
 
     internal static string GetFletchArch(Architecture arch) => arch == Architecture.Arm64 ? "arm64" : "amd64";
-    internal static (string Primary, string? Legacy) GetAppInstallerAssetNames(
-        Architecture arch, string cleanVersion, bool preferNoCore = false) {
-        var a = arch == Architecture.Arm64 ? "arm64" : "x64";
-        return preferNoCore
-            ? ($"Dart-Setup-win-{a}-nocore.exe", $"Dart-Setup-win-{a}.exe")
-            : ($"Dart-Setup-win-{a}.exe", $"Dart-win-{a}-Setup.exe");
-    }
     internal static string[] GetAppInstallerCandidates(
         Architecture arch, string cleanVersion, bool preferNoCore = false) {
         var a = arch == Architecture.Arm64 ? "arm64" : "x64";

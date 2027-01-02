@@ -351,6 +351,7 @@ jobs:
     name: CI Gate
     needs:
       - lint-and-format
+      - hygiene-and-workflow-lint
       - build-and-verify
     if: always()
     runs-on: ubuntu-latest
@@ -360,14 +361,17 @@ jobs:
       - name: Verify all upstream CI jobs succeeded
         env:
           LINT_RESULT: ${{ needs.lint-and-format.result }}
+          HYGIENE_RESULT: ${{ needs.hygiene-and-workflow-lint.result }}
           BUILD_RESULT: ${{ needs.build-and-verify.result }}
         run: |
           set -euo pipefail
           echo "lint-and-format: ${LINT_RESULT}"
+          echo "hygiene-and-workflow-lint: ${HYGIENE_RESULT}"
           echo "build-and-verify: ${BUILD_RESULT}"
           failed=0
           for entry in \
             "lint-and-format:${LINT_RESULT}" \
+            "hygiene-and-workflow-lint:${HYGIENE_RESULT}" \
             "build-and-verify:${BUILD_RESULT}"; do
             job="${entry%%:*}"
             result="${entry#*:}"

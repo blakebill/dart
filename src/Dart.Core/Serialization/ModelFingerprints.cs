@@ -119,6 +119,8 @@ public static class ModelFingerprints {
             string.CompareOrdinal(x.Name, y.Name);
     }
 
+    private delegate void DictValueWriter<TValue>(ref CanonicalHashWriter writer, TValue value);
+
     private ref struct CanonicalHashWriter : IDisposable {
         private IncrementalHash _hash;
         private byte[] _buf;
@@ -274,37 +276,7 @@ public static class ModelFingerprints {
             WriteByte((byte)']');
         }
 
-        private void WriteStringDict(Dictionary<string, string>? dict) {
-            if (dict is null || dict.Count == 0) {
-                WriteBytes("o0{}"u8);
-                return;
-            }
-            if (dict.Count == 1) {
-                foreach (var kv in dict) {
-                    WriteBytes("o1{"u8);
-                    WriteString(kv.Key);
-                    WriteNullableString(kv.Value);
-                    WriteByte((byte)'}');
-                }
-                return;
-            }
-            var entries = ArrayPool<KeyValuePair<string, string>>.Shared.Rent(dict.Count);
-            try {
-                var count = 0;
-                foreach (var kv in dict) entries[count++] = kv;
-                Array.Sort(entries, 0, count, KeyValuePairOrdinalComparer<string>.Instance);
-                WritePrefixed((byte)'o', count, (byte)'{');
-                for (var i = 0; i < count; i++) {
-                    WriteString(entries[i].Key);
-                    WriteNullableString(entries[i].Value);
-                }
-                WriteByte((byte)'}');
-            } finally {
-                ArrayPool<KeyValuePair<string, string>>.Shared.Return(entries, clearArray: true);
-            }
-        }
-
-        private void WriteStringListDict(Dictionary<string, List<string>>? dict) {
+        private void WriteSortedDict<TValue>(Dictionary<string, TValue>? dict, DictValueWriter<TValue> writeValue) where TValue : class {
             if (dict is null || dict.Count == 0) {
                 WriteBytes("o0{}"u8);
                 return;
@@ -314,94 +286,31 @@ public static class ModelFingerprints {
                     WriteBytes("o1{"u8);
                     WriteString(kv.Key);
                     if (kv.Value is null) WriteNull();
-                    else WriteStringList(kv.Value);
+                    else writeValue(ref this, kv.Value);
                     WriteByte((byte)'}');
                 }
                 return;
             }
-            var entries = ArrayPool<KeyValuePair<string, List<string>>>.Shared.Rent(dict.Count);
+            var entries = ArrayPool<KeyValuePair<string, TValue>>.Shared.Rent(dict.Count);
             try {
                 var count = 0;
                 foreach (var kv in dict) entries[count++] = kv;
-                Array.Sort(entries, 0, count, KeyValuePairOrdinalComparer<List<string>>.Instance);
+                Array.Sort(entries, 0, count, KeyValuePairOrdinalComparer<TValue>.Instance);
                 WritePrefixed((byte)'o', count, (byte)'{');
                 for (var i = 0; i < count; i++) {
                     WriteString(entries[i].Key);
                     var val = entries[i].Value;
                     if (val is null) WriteNull();
-                    else WriteStringList(val);
+                    else writeValue(ref this, val);
                 }
                 WriteByte((byte)'}');
             } finally {
-                ArrayPool<KeyValuePair<string, List<string>>>.Shared.Return(entries, clearArray: true);
+                ArrayPool<KeyValuePair<string, TValue>>.Shared.Return(entries, clearArray: true);
             }
         }
 
-        private void WriteRuleProviderDict(Dictionary<string, RuleProviderDef>? dict) {
-            if (dict is null || dict.Count == 0) {
-                WriteBytes("o0{}"u8);
-                return;
-            }
-            if (dict.Count == 1) {
-                foreach (var kv in dict) {
-                    WriteBytes("o1{"u8);
-                    WriteString(kv.Key);
-                    if (kv.Value is null) WriteNull();
-                    else WriteRuleProviderDef(kv.Value);
-                    WriteByte((byte)'}');
-                }
-                return;
-            }
-            var entries = ArrayPool<KeyValuePair<string, RuleProviderDef>>.Shared.Rent(dict.Count);
-            try {
-                var count = 0;
-                foreach (var kv in dict) entries[count++] = kv;
-                Array.Sort(entries, 0, count, KeyValuePairOrdinalComparer<RuleProviderDef>.Instance);
-                WritePrefixed((byte)'o', count, (byte)'{');
-                for (var i = 0; i < count; i++) {
-                    WriteString(entries[i].Key);
-                    var val = entries[i].Value;
-                    if (val is null) WriteNull();
-                    else WriteRuleProviderDef(val);
-                }
-                WriteByte((byte)'}');
-            } finally {
-                ArrayPool<KeyValuePair<string, RuleProviderDef>>.Shared.Return(entries, clearArray: true);
-            }
-        }
-
-        private void WriteProxyProviderDict(Dictionary<string, Dictionary<string, JsonElement>>? dict) {
-            if (dict is null || dict.Count == 0) {
-                WriteBytes("o0{}"u8);
-                return;
-            }
-            if (dict.Count == 1) {
-                foreach (var kv in dict) {
-                    WriteBytes("o1{"u8);
-                    WriteString(kv.Key);
-                    if (kv.Value is null) WriteNull();
-                    else WriteJsonElementDict(kv.Value, skip: null);
-                    WriteByte((byte)'}');
-                }
-                return;
-            }
-            var entries = ArrayPool<KeyValuePair<string, Dictionary<string, JsonElement>>>.Shared.Rent(dict.Count);
-            try {
-                var count = 0;
-                foreach (var kv in dict) entries[count++] = kv;
-                Array.Sort(entries, 0, count, KeyValuePairOrdinalComparer<Dictionary<string, JsonElement>>.Instance);
-                WritePrefixed((byte)'o', count, (byte)'{');
-                for (var i = 0; i < count; i++) {
-                    WriteString(entries[i].Key);
-                    var val = entries[i].Value;
-                    if (val is null) WriteNull();
-                    else WriteJsonElementDict(val, skip: null);
-                }
-                WriteByte((byte)'}');
-            } finally {
-                ArrayPool<KeyValuePair<string, Dictionary<string, JsonElement>>>.Shared.Return(entries, clearArray: true);
-            }
-        }
+        private void WriteStringListDict(Dictionary<string, List<string>>? dict) =>
+            WriteSortedDict(dict, static (ref CanonicalHashWriter w, List<string> v) => w.WriteStringList(v));
 
         private void WriteJsonElementDict(Dictionary<string, JsonElement>? dict, string? skip) {
             if (dict is null || dict.Count == 0) {
@@ -525,7 +434,7 @@ public static class ModelFingerprints {
             if (opt.Headers is not null) count++;
             if (opt.Path is not null) count++;
             WritePrefixed((byte)'o', count, (byte)'{');
-            if (opt.Headers is not null) { WriteAsciiKey("headers"u8); WriteStringDict(opt.Headers); }
+            if (opt.Headers is not null) { WriteAsciiKey("headers"u8); WriteSortedDict(opt.Headers, static (ref CanonicalHashWriter w, string v) => w.WriteString(v)); }
             if (opt.Path is not null) WritePropString("path"u8, opt.Path);
             WriteByte((byte)'}');
         }
@@ -753,10 +662,10 @@ public static class ModelFingerprints {
             WriteStringListDict(clashHosts);
 
             WriteAsciiKey("clashProxyProviders"u8);
-            WriteProxyProviderDict(clashProxyProviders);
+            WriteSortedDict(clashProxyProviders, static (ref CanonicalHashWriter w, Dictionary<string, JsonElement> v) => w.WriteJsonElementDict(v, skip: null));
 
             WriteAsciiKey("clashRuleProviders"u8);
-            WriteRuleProviderDict(clashRuleProviders);
+            WriteSortedDict(clashRuleProviders, static (ref CanonicalHashWriter w, RuleProviderDef v) => w.WriteRuleProviderDef(v));
 
             WriteAsciiKey("clashRules"u8);
             WriteStringList(clashRules);

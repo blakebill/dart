@@ -3219,10 +3219,17 @@ public sealed class HotPathBenchmarkTests : IDisposable
         };
         var opts = new CoreConfigBuildOptions { Settings = settings, HasGeoData = true };
 
+        // Pre-warm JIT/Dynamic PGO across both profile sizes before timing either branch.
+        for (var w = 0; w < 3; w++)
+        {
+            _ = CoreConfigBuilder.Build(smallProfile, opts);
+            _ = CoreConfigBuilder.Build(largeProfile, opts);
+        }
+
         BuiltCoreConfig? smallBuilt = null;
         BuiltCoreConfig? largeBuilt = null;
-        var smallBuildMs = MeasureMedianMs(() => smallBuilt = CoreConfigBuilder.Build(smallProfile, opts), warmup: 1, runs: 5);
-        var largeBuildMs = MeasureMedianMs(() => largeBuilt = CoreConfigBuilder.Build(largeProfile, opts), warmup: 1, runs: 5);
+        var smallBuildMs = MeasureMedianMs(() => smallBuilt = CoreConfigBuilder.Build(smallProfile, opts), warmup: 2, runs: 7);
+        var largeBuildMs = MeasureMedianMs(() => largeBuilt = CoreConfigBuilder.Build(largeProfile, opts), warmup: 2, runs: 7);
 
         Assert.NotNull(smallBuilt);
         Assert.NotNull(largeBuilt);

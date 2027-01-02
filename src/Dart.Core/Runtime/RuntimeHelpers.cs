@@ -1139,17 +1139,54 @@ public static class ProfilesRenderHelper {
 
     public static int ComputeLocalNodeContentHash(ProxyNode n) {
         var hc = new HashCode();
-        hc.Add(HashCode.Combine(n.Name, n.Type, n.Server, n.Port, n.AlterId, n.Tls, n.Udp, n.SkipCertVerify));
-        hc.Add(HashCode.Combine(n.MinIdleSession, n.PortHopInterval, n.ProviderName, n.Cipher, n.Password, n.Uuid, n.Username, n.AuthStr));
-        hc.Add(HashCode.Combine(n.Flow, n.Network, n.Plugin, n.Obfs, n.Up, n.Down, n.IdleCheck, n.PacketEncoding));
-        hc.Add(HashCode.Combine(n.Servername, n.ClientFingerprint, n.ObfsPassword, n.CongestionControl,
-            n.UdpRelayMode, n.IdleTimeout, n.DialerProxy, n.GrpcOpts?.ServiceName));
-        hc.Add(HashCode.Combine(n.Reality?.PublicKey, n.Reality?.ShortId, n.WsOpts?.Path, n.H2Opts?.Path));
-        AddStringList(ref hc, n.Alpn);
-        AddStringList(ref hc, n.H2Opts?.Host);
-        AddStringDict(ref hc, n.WsOpts?.Headers);
-        AddJsonDict(ref hc, n.PluginOpts);
-        AddJsonDict(ref hc, n.RawProxy);
+        hc.Add(n.Name);
+        hc.Add(n.Type);
+        hc.Add(n.Server);
+        hc.Add(n.Port);
+        var flags = (n.Tls.HasValue ? (n.Tls.Value ? 2 : 1) : 0)
+            | ((n.Udp.HasValue ? (n.Udp.Value ? 2 : 1) : 0) << 2)
+            | ((n.SkipCertVerify.HasValue ? (n.SkipCertVerify.Value ? 2 : 1) : 0) << 4);
+        hc.Add(flags);
+        if (n.AlterId.HasValue) { hc.Add(1); hc.Add(n.AlterId.Value); }
+        if (n.MinIdleSession.HasValue) { hc.Add(2); hc.Add(n.MinIdleSession.Value); }
+        if (n.PortHopInterval.HasValue) { hc.Add(3); hc.Add(n.PortHopInterval.Value); }
+        if (n.ProviderName is not null) { hc.Add(4); hc.Add(n.ProviderName); }
+        if (n.Cipher is not null) { hc.Add(5); hc.Add(n.Cipher); }
+        if (n.Password is not null) { hc.Add(6); hc.Add(n.Password); }
+        if (n.Uuid is not null) { hc.Add(7); hc.Add(n.Uuid); }
+        if (n.Username is not null) { hc.Add(8); hc.Add(n.Username); }
+        if (n.AuthStr is not null) { hc.Add(9); hc.Add(n.AuthStr); }
+        if (n.Flow is not null) { hc.Add(10); hc.Add(n.Flow); }
+        if (n.Network is not null) { hc.Add(11); hc.Add(n.Network); }
+        if (n.Plugin is not null) { hc.Add(12); hc.Add(n.Plugin); }
+        if (n.Obfs is not null) { hc.Add(13); hc.Add(n.Obfs); }
+        if (n.Up is not null) { hc.Add(14); hc.Add(n.Up); }
+        if (n.Down is not null) { hc.Add(15); hc.Add(n.Down); }
+        if (n.IdleCheck is not null) { hc.Add(16); hc.Add(n.IdleCheck); }
+        if (n.PacketEncoding is not null) { hc.Add(17); hc.Add(n.PacketEncoding); }
+        if (n.Servername is not null) { hc.Add(18); hc.Add(n.Servername); }
+        if (n.ClientFingerprint is not null) { hc.Add(19); hc.Add(n.ClientFingerprint); }
+        if (n.ObfsPassword is not null) { hc.Add(20); hc.Add(n.ObfsPassword); }
+        if (n.CongestionControl is not null) { hc.Add(21); hc.Add(n.CongestionControl); }
+        if (n.UdpRelayMode is not null) { hc.Add(22); hc.Add(n.UdpRelayMode); }
+        if (n.IdleTimeout is not null) { hc.Add(23); hc.Add(n.IdleTimeout); }
+        if (n.DialerProxy is not null) { hc.Add(24); hc.Add(n.DialerProxy); }
+        if (n.GrpcOpts is { ServiceName: not null } grpc) { hc.Add(25); hc.Add(grpc.ServiceName); }
+        if (n.Reality is { } reality) {
+            if (reality.PublicKey is not null) { hc.Add(26); hc.Add(reality.PublicKey); }
+            if (reality.ShortId is not null) { hc.Add(27); hc.Add(reality.ShortId); }
+        }
+        if (n.WsOpts is { } ws) {
+            if (ws.Path is not null) { hc.Add(28); hc.Add(ws.Path); }
+            if (ws.Headers is not null) { hc.Add(29); AddStringDict(ref hc, ws.Headers); }
+        }
+        if (n.H2Opts is { } h2) {
+            if (h2.Path is not null) { hc.Add(30); hc.Add(h2.Path); }
+            if (h2.Host is not null) { hc.Add(31); AddStringList(ref hc, h2.Host); }
+        }
+        if (n.Alpn is not null) { hc.Add(32); AddStringList(ref hc, n.Alpn); }
+        if (n.PluginOpts is not null) { hc.Add(33); AddJsonDict(ref hc, n.PluginOpts); }
+        if (n.RawProxy is not null) { hc.Add(34); AddJsonDict(ref hc, n.RawProxy); }
         return hc.ToHashCode();
     }
 

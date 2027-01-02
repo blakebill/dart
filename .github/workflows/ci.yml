@@ -232,3 +232,36 @@ jobs:
 
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - lint-and-format
+      - build-and-verify
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify all upstream CI jobs succeeded
+        env:
+          LINT_RESULT: ${{ needs.lint-and-format.result }}
+          BUILD_RESULT: ${{ needs.build-and-verify.result }}
+        run: |
+          set -euo pipefail
+          echo "lint-and-format: ${LINT_RESULT}"
+          echo "build-and-verify: ${BUILD_RESULT}"
+          failed=0
+          for entry in \
+            "lint-and-format:${LINT_RESULT}" \
+            "build-and-verify:${BUILD_RESULT}"; do
+            job="${entry%%:*}"
+            result="${entry#*:}"
+            if [ "${result}" != "success" ]; then
+              echo "::error::Upstream job '${job}' did not succeed (result: ${result})."
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ]; then
+            exit 1
+          fi

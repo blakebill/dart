@@ -59,6 +59,59 @@ jobs:
       - name: Run shared lint and format checks
         run: ./scripts/lint.ps1 -InstallModule -PSScriptAnalyzerVersion $env:PSSCRIPTANALYZER_VERSION
 
+  hygiene-and-workflow-lint:
+    name: Hygiene & Workflow Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-py3.12-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            pre-commit-${{ runner.os }}-py3.12-
+
+      - name: Install pre-commit
+        shell: bash
+        run: python -m pip install --disable-pip-version-check pre-commit
+
+      - name: Validate and run pre-commit hygiene hooks
+        shell: bash
+        env:
+          SKIP: dart-lint
+        run: |
+          set -euo pipefail
+          pre-commit validate-config
+          pre-commit run --all-files --show-diff-on-failure
+
+      - name: Run actionlint
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: '1.7.12'
+          ACTIONLINT_SHA256: '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8'
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "${tmp_dir}"' EXIT
+          curl -fsSL -o "${tmp_dir}/${archive}" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${tmp_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp_dir}/${archive}" -C "${tmp_dir}" actionlint
+          "${tmp_dir}/actionlint" -verbose
+
   build-and-verify:
     name: Build, Test & NativeAOT (${{ matrix.arch }})
     strategy:

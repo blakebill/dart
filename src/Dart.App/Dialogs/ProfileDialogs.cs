@@ -68,19 +68,53 @@ public static partial class AppDialogs {
         }, saveButtonText: saveText, footerHint: hint, allowNonYamlSubscription: allowNonYamlSubscription);
     }
 
-    public static async Task<bool> ShowRawProfileEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
+    private sealed record LoadedProfileEditor(string Name, string Initial);
+
+    private static bool IsLiveApplyTarget(DartController ctrl, string? profileId) =>
+        ctrl.Core.IsRunning && (profileId == null || Eq(ctrl.Store.ActiveSubId, profileId));
+
+    private static async Task<bool> ShowLoadedModalYamlEditorAsync<TState>(
+        XamlRoot? xamlRoot, DartController ctrl, string? profileId, Func<TState?> loadState,
+        Func<TState, bool, string> buildTitle, Func<TState, string> getInitialRaw,
+        string stoppedHintEn, string stoppedHintZh,
+        Func<string, bool, bool, Task<string?>> onSaveAsync,
+        bool allowNonYamlSubscription = false) where TState : class {
         using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
-        var loaded = await Task.Run(() => (Raw: ctrl.Store.GetSubscriptionNameAndRaw(profileId),
-            Meta: ctrl.Store.GetSubscriptionMetadata(profileId)));
-        if (loaded.Raw == null || loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        var (subName, raw) = loaded.Raw.Value; var expectedHash = loaded.Meta.ConfigHash;
-        var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
-        return await ShowModalYamlEditorCoreAsync(ctrl,
-            L(en, $"Edit Content · {subName}", $"编辑配置内容 · {subName}"), raw, en, isActiveAndRunning,
+        var state = await Task.Run(loadState);
+        if (state == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
+        return await ShowModalYamlEditorCoreAsync(ctrl, buildTitle(state, en), getInitialRaw(state), en,
+            IsLiveApplyTarget(ctrl, profileId), stoppedHintEn, stoppedHintZh,
+            edited => onSaveAsync(edited, en, IsLiveApplyTarget(ctrl, profileId)),
+            allowNonYamlSubscription: allowNonYamlSubscription);
+    }
+
+    private static async Task<bool> ShowResetConfirmDialogCoreAsync(
+        XamlRoot? xamlRoot, DartController ctrl, string titleEn, string titleZh, string msgEn, string msgZh,
+        string priEn, string priZh, string liveEn, string liveZh, string stoppedEn, string stoppedZh, Func<Task> resetAsync) {
+        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
+        var errBar = MakeErrorBar();
+        var dlg = BuildDlg(root, L(en, titleEn, titleZh), VStack(10, Txt(L(en, msgEn, msgZh), 13.5, wrap: true), errBar),
+            pri: L(en, priEn, priZh), close: L(en, "Cancel", "取消"), minW: 400, maxW: 520, def: ContentDialogButton.Close);
+        var reset = false;
+        BindDeferredClick(dlg, true, async _ => {
+            var willApplyLive = ctrl.Core.IsRunning;
+            await resetAsync(); reset = true;
+            ctrl.RaiseToast(willApplyLive ? L(en, liveEn, liveZh) : L(en, stoppedEn, stoppedZh), false);
+        }, errBar: errBar);
+        await ShowDialogSerializedAsync(dlg); return reset;
+    }
+
+    public static Task<bool> ShowRawProfileEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
+        string? expectedHash = null;
+        return ShowLoadedModalYamlEditorAsync(xamlRoot, ctrl, profileId, () => {
+            if (ctrl.Store.GetSubscriptionNameAndRaw(profileId) is not { } raw
+                || ctrl.Store.GetSubscriptionMetadata(profileId) is not { } meta) return null;
+            expectedHash = meta.ConfigHash;
+            return new LoadedProfileEditor(raw.Name, raw.Raw);
+        }, static (s, en) => L(en, $"Edit Content · {s.Name}", $"编辑配置内容 · {s.Name}"), static s => s.Initial,
             "Saved to disk; takes effect when core starts or profile is activated · Ctrl+S Save",
             "仅保存到本地，内核启动或启用该配置后生效 · Ctrl+S 保存",
-            async edited => {
-                var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+            async (edited, en, willApplyLive) => {
                 try {
                     var upd = await ctrl.SaveRawSubscriptionContentAsync(profileId, edited, expectedConfigHash: expectedHash);
                     var dropSuffix = upd.LastDropDiagnostics is { HasDrops: true } diag
@@ -102,20 +136,14 @@ public static partial class AppDialogs {
             }, allowNonYamlSubscription: true);
     }
 
-    public static async Task<bool> ShowProfileOverrideEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) {
-        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
-        var loaded = await Task.Run(() => (
-            Meta: ctrl.Store.GetSubscriptionMetadata(profileId),
-            Initial: ctrl.GetProfileOverrideEditorContent(profileId)));
-        if (loaded.Meta == null || App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        var subName = loaded.Meta.Name;
-        var isActiveAndRunning = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
-        return await ShowModalYamlEditorCoreAsync(ctrl,
-            L(en, $"Edit Override YAML · {subName}", $"编辑覆写 YAML · {subName}"), loaded.Initial, en, isActiveAndRunning,
+    public static Task<bool> ShowProfileOverrideEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl, string profileId) =>
+        ShowLoadedModalYamlEditorAsync(xamlRoot, ctrl, profileId,
+            () => ctrl.Store.GetSubscriptionMetadata(profileId) is { } meta
+                ? new LoadedProfileEditor(meta.Name, ctrl.GetProfileOverrideEditorContent(profileId)) : null,
+            static (s, en) => L(en, $"Edit Override YAML · {s.Name}", $"编辑覆写 YAML · {s.Name}"), static s => s.Initial,
             "Persists across subscription refreshes; takes effect when core starts or profile is activated · Ctrl+S Save",
             "订阅更新后自动保留；内核启动或启用该配置后生效 · Ctrl+S 保存",
-            async edited => {
-                var willApplyLive = ctrl.Core.IsRunning && Eq(ctrl.Store.ActiveSubId, profileId);
+            async (edited, en, willApplyLive) => {
                 await ctrl.SaveProfileOverrideYamlAsync(profileId, edited);
                 var cleared = string.IsNullOrWhiteSpace(ctrl.Store.GetSubscriptionMetadata(profileId)?.OverrideYaml);
                 ctrl.RaiseToast(cleared
@@ -129,18 +157,13 @@ public static partial class AppDialogs {
                             : L(en, "Profile override saved; takes effect when this profile is activated.", "配置覆写已保存，启用该配置后生效。"), false);
                 return null;
             });
-    }
 
-    public static async Task<bool> ShowGlobalProfileMergeEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
-        var initialYaml = await Task.Run(ctrl.GetGlobalProfileMergeEditorContent);
-        if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        return await ShowModalYamlEditorCoreAsync(ctrl,
-            L(en, "Edit Global Profile Merge · YAML", "编辑全局配置覆写 · YAML"), initialYaml, en, ctrl.Core.IsRunning,
+    public static Task<bool> ShowGlobalProfileMergeEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) =>
+        ShowLoadedModalYamlEditorAsync(xamlRoot, ctrl, null, ctrl.GetGlobalProfileMergeEditorContent,
+            static (_, en) => L(en, "Edit Global Profile Merge · YAML", "编辑全局配置覆写 · YAML"), static raw => raw,
             "Applied to all profiles before per-profile overrides · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
             "应用于所有配置（先于单配置覆写生效）· Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存",
-            async edited => {
-                var willApplyLive = ctrl.Core.IsRunning;
+            async (edited, en, willApplyLive) => {
                 await ctrl.SaveGlobalProfileMergeYamlAsync(edited);
                 var cleared = !ctrl.HasGlobalProfileMerge;
                 ctrl.RaiseToast(cleared
@@ -152,76 +175,37 @@ public static partial class AppDialogs {
                         : L(en, "Global profile merge saved; takes effect on next core start.", "全局配置覆写已保存，下次启动内核后生效。"), false);
                 return null;
             });
-    }
 
-    public static async Task<bool> ShowResetGlobalProfileMergeConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
-        var errBar = MakeErrorBar();
-        var msg = L(en,
+    public static Task<bool> ShowResetGlobalProfileMergeConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) =>
+        ShowResetConfirmDialogCoreAsync(xamlRoot, ctrl, "Reset Global Profile Merge", "清除全局配置覆写",
             "Clear the global profile merge YAML? Per-profile overrides and raw subscriptions will remain intact.",
-            "确定要清除全局配置覆写 YAML 吗？各订阅的独立覆写与原始内容将保持不变。");
-        var dlg = BuildDlg(root, L(en, "Reset Global Profile Merge", "清除全局配置覆写"),
-            VStack(10, Txt(msg, 13.5, wrap: true), errBar),
-            pri: L(en, "Reset", "清除"), close: L(en, "Cancel", "取消"),
-            minW: 400, maxW: 520, def: ContentDialogButton.Close);
-        var reset = false;
-        BindDeferredClick(dlg, true, async _ => {
-            var willApplyLive = ctrl.Core.IsRunning;
-            await ctrl.ResetGlobalProfileMergeYamlAsync();
-            reset = true;
-            ctrl.RaiseToast(willApplyLive
-                ? L(en, "Global profile merge cleared and applied.", "已清除全局配置覆写并立即生效。")
-                : L(en, "Global profile merge cleared; takes effect on next core start.",
-                    "已清除全局配置覆写，下次启动内核后生效。"), false);
-        }, errBar: errBar);
-        await ShowDialogSerializedAsync(dlg);
-        return reset;
-    }
+            "确定要清除全局配置覆写 YAML 吗？各订阅的独立覆写与原始内容将保持不变。", "Reset", "清除",
+            "Global profile merge cleared and applied.", "已清除全局配置覆写并立即生效。",
+            "Global profile merge cleared; takes effect on next core start.", "已清除全局配置覆写，下次启动内核后生效。",
+            () => ctrl.ResetGlobalProfileMergeYamlAsync());
 
-    public static async Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        using var g = Enter(xamlRoot, ctrl, out _, out var en); if (!g.Ok) return false;
-        var initialYaml = await Task.Run(ctrl.GetMainConfigEditorContent);
-        if (App.CurrentApp.MainShell is { IsHiddenInTray: true }) return false;
-        return await ShowModalYamlEditorCoreAsync(ctrl,
-            L(en, "Edit Main Configuration · config.yaml", "编辑主配置文件 · config.yaml"), initialYaml, en, ctrl.Core.IsRunning,
+    public static Task<bool> ShowMainConfigEditorDialogAsync(XamlRoot? xamlRoot, DartController ctrl) =>
+        ShowLoadedModalYamlEditorAsync(xamlRoot, ctrl, null, ctrl.GetMainConfigEditorContent,
+            static (_, en) => L(en, "Edit Main Configuration · config.yaml", "编辑主配置文件 · config.yaml"), static raw => raw,
             "Saved to disk; takes effect on next core start · Ctrl+F Find · Ctrl+Z Undo · Ctrl+S Save",
             "已保存到本地，下次启动内核后生效 · Ctrl+F 搜索 · Ctrl+Z 撤销 · Ctrl+S 保存",
-            async edited => {
-                var willApplyLive = ctrl.Core.IsRunning;
+            async (edited, en, willApplyLive) => {
                 await ctrl.SaveMainConfigYamlAsync(edited);
                 ctrl.RaiseToast(willApplyLive
-                    ? L(en, "Main configuration saved and applied to running core.",
-                        "主配置文件已保存并应用到运行中的内核。")
-                    : L(en, "Main configuration saved; takes effect on next core start.",
-                        "主配置文件已保存，下次启动内核后生效。"), false);
+                    ? L(en, "Main configuration saved and applied to running core.", "主配置文件已保存并应用到运行中的内核。")
+                    : L(en, "Main configuration saved; takes effect on next core start.", "主配置文件已保存，下次启动内核后生效。"), false);
                 return null;
             });
-    }
 
-    public static async Task<bool> ShowResetMainConfigConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) {
-        using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;
-        var errBar = MakeErrorBar();
-        var msg = L(en,
+    public static Task<bool> ShowResetMainConfigConfirmDialogAsync(XamlRoot? xamlRoot, DartController ctrl) =>
+        ShowResetConfirmDialogCoreAsync(xamlRoot, ctrl, "Reset Main Configuration", "恢复默认主配置",
             "Reset the main configuration to Dart's default generated config? Custom YAML overrides will be cleared, "
             + "while existing ports, TUN, DNS, and routing mode settings are preserved.",
-            "确定要恢复主配置文件为默认生成配置吗？这将清除自定义 YAML 覆写，并保留当前的端口、TUN、DNS 与路由模式设置。");
-        var dlg = BuildDlg(root, L(en, "Reset Main Configuration", "恢复默认主配置"),
-            VStack(10, Txt(msg, 13.5, wrap: true), errBar),
-            pri: L(en, "Reset Default", "恢复默认"), close: L(en, "Cancel", "取消"),
-            minW: 400, maxW: 520, def: ContentDialogButton.Close);
-        var reset = false;
-        BindDeferredClick(dlg, true, async _ => {
-            var willApplyLive = ctrl.Core.IsRunning;
-            await ctrl.ResetMainConfigYamlAsync();
-            reset = true;
-            ctrl.RaiseToast(willApplyLive
-                ? L(en, "Restored default main configuration and applied.", "已恢复默认主配置并立即生效。")
-                : L(en, "Restored default main configuration; takes effect on next core start.",
-                    "已恢复默认主配置，下次启动内核后生效。"), false);
-        }, errBar: errBar);
-        await ShowDialogSerializedAsync(dlg);
-        return reset;
-    }
+            "确定要恢复主配置文件为默认生成配置吗？这将清除自定义 YAML 覆写，并保留当前的端口、TUN、DNS 与路由模式设置。",
+            "Reset Default", "恢复默认",
+            "Restored default main configuration and applied.", "已恢复默认主配置并立即生效。",
+            "Restored default main configuration; takes effect on next core start.", "已恢复默认主配置，下次启动内核后生效。",
+            () => ctrl.ResetMainConfigYamlAsync());
 
     public static async Task<bool> ShowProfileMetadataDialogAsync(XamlRoot? xamlRoot, DartController ctrl, SubscriptionMetadata sub) {
         using var g = Enter(xamlRoot, ctrl, out var root, out var en); if (!g.Ok) return false;

@@ -87,7 +87,7 @@ public sealed partial class ConnectionsView : LivePollingPageBase {
             SetPos(SearchBox, 0, 0); SetPos(_filterDrops, stacked ? 1 : 0, stacked ? 0 : 1);
             SearchBox.HorizontalAlignment = stacked ? HAlign.Stretch : HAlign.Left;
         }
-        SearchBox.Width = stacked ? double.NaN : w < 700 ? 180 : w < 920 ? 235 : 280;
+        SearchBox.Width = stacked ? double.NaN : w < 820 ? 175 : w < 980 ? 225 : 280;
     }
     private (ItemsRepeater Rep, PooledElementFactory Fac) MakeConnRepeater(Func<List<ConnectionItem>> rows) =>
         CreatePooledRepeater(

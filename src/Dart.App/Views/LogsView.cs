@@ -62,8 +62,8 @@ public sealed partial class LogsView : ShellPageBase {
         _lastAutoScrolledKey = "", _lastIncFilterKey = "";
     private string? _appliedLabelsLang;
     private long _lastFilteredRawSeq = -1, _lastFilteredFirstSeq = -1;
-    private int _navGeneration, _visibleLimit = InitialWindowSize, _hiddenEarlierCount;
-    private bool _isCompactWidth, _isStackedToolbar, _wrapLines = true, _pendingAutoScroll, _hasCompletedInitialScroll, _isExpandingEarlier;
+    private int _navGeneration, _visibleLimit = InitialWindowSize, _hiddenEarlierCount, _labelMode = -1;
+    private bool _isStackedToolbar, _wrapLines = true, _pendingAutoScroll, _hasCompletedInitialScroll, _isExpandingEarlier;
     public override string TabKey => "logs";
     public LogsView() => NavigationCacheMode = NavigationCacheMode.Enabled;
     public override bool FocusSearchBox() => Initialized && _logSearch.Focus(FocusState.Keyboard);
@@ -110,7 +110,7 @@ public sealed partial class LogsView : ShellPageBase {
             (k, _) => { _searchDebouncer?.Cancel(); _levelFilter = k; Refresh(); }, itemPadding: new(9, 4, 9, 4));
         Id(_lvlSelectorBar, "LogsLevelBar");
         _logSearch = Id(CreateSearchBox("搜索关键词..."), "LogsSearchBox");
-        (_logSearch.MinWidth, _logSearch.MaxWidth, _logSearch.HorizontalAlignment) = (96, 360, HAlign.Stretch);
+        (_logSearch.MinWidth, _logSearch.MaxWidth, _logSearch.HorizontalAlignment) = (90, 360, HAlign.Stretch);
         _searchDebouncer = new(DispatcherQueue, () => { if (Initialized && IsPageActive) Refresh(); });
         _logSearch.TextChanged += (s, a) => _searchDebouncer.HandleTextChanged(s, a);
         _logSearch.QuerySubmitted += (_, _) => _searchDebouncer.FlushNow();
@@ -219,10 +219,11 @@ public sealed partial class LogsView : ShellPageBase {
         if (rebind) { _lastRenderKey = _lastAutoScrolledKey = ""; Refresh(); }
     }
     protected override void OnResponsiveWidthChanged(double width, bool force) {
-        bool compact = width < 860, stacked = width > 0 && width < 640;
-        if (!force && compact == _isCompactWidth && stacked == _isStackedToolbar) return;
+        var stacked = width > 0 && width < 720;
+        var labelMode = stacked ? (width >= 480 ? 1 : 0) : (width >= 1140 ? 2 : width >= 920 ? 1 : 0);
+        if (!force && labelMode == _labelMode && stacked == _isStackedToolbar) return;
         var layoutChanged = force || stacked != _isStackedToolbar;
-        (_isCompactWidth, _isStackedToolbar) = (compact, stacked);
+        (_labelMode, _isStackedToolbar) = (labelMode, stacked);
         if (layoutChanged) {
             SetCols(_toolbar, stacked ? "Auto,1*" : "Auto,1*,Auto", stacked ? 2 : 0);
             (_toolbar.RowSpacing, _actionsBar.HorizontalAlignment) = (stacked ? 4 : 0, stacked ? HAlign.Left : HAlign.Right);
@@ -230,10 +231,13 @@ public sealed partial class LogsView : ShellPageBase {
             SetPos(_lvlSelectorBar, 0, 0); SetPos(_logSearch, 0, 1);
             SetPos(_actionsBar, stacked ? 1 : 0, stacked ? 0 : 2, stacked ? 2 : 1);
         }
-        var pad = new Thickness(compact ? 8 : 9, 0, compact ? 8 : 9, 0);
-        foreach (var l in _actionLabels) SetVis(l, !compact); foreach (var b in _actionBtns) b.Padding = pad;
+        for (var i = 0; i < _actionLabels.Length; i++) {
+            var show = labelMode == 2 || (labelMode == 1 && i < 2);
+            SetVis(_actionLabels[i], show);
+            _actionBtns[i].Padding = new(show ? 9 : 8, 0, show ? 9 : 8, 0);
+        }
         (_coreLogLevelCombo.MinWidth, _logSearch.MinWidth, _logSearch.MaxWidth) =
-            (compact ? 96 : 104, stacked ? 90 : 96, stacked ? double.PositiveInfinity : compact ? 220 : 360);
+            (labelMode == 2 ? 104 : 96, 90, stacked ? double.PositiveInfinity : 360);
         UpdateLogScrollHeight(LastViewportHeight);
     }
     private void SyncCoreLogLevelSelection(string rawLevel, bool force = false) {
@@ -330,6 +334,26 @@ public sealed partial class LogsView : ShellPageBase {
         _activeRows.Count > 0 ? _activeRows[^1].BoundSequence : 0L);
     internal void TriggerExpandEarlierForTest() => ExpandEarlierLogs();
     internal void SetLevelFilterForTest(string level) { _levelFilter = level; Refresh(); }
+    internal bool IsToolbarUnclippedForTest(out string diag) {
+        _toolbar.UpdateLayout();
+        double tbW = _toolbar.ActualWidth, lvlW = _lvlSelectorBar.ActualWidth,
+            srchW = _logSearch.ActualWidth, actW = _actionsBar.ActualWidth;
+        if (tbW <= 0 || lvlW <= 0 || srchW <= 0 || actW <= 0) {
+            diag = $"zero-size tb={tbW:0.#} lvl={lvlW:0.#} srch={srchW:0.#} act={actW:0.#}";
+            return false;
+        }
+        double lvlX = _lvlSelectorBar.TransformToVisual(_toolbar).TransformPoint(new(0, 0)).X,
+            srchX = _logSearch.TransformToVisual(_toolbar).TransformPoint(new(0, 0)).X,
+            actX = _actionsBar.TransformToVisual(_toolbar).TransformPoint(new(0, 0)).X;
+        double lvlR = lvlX + lvlW, srchR = srchX + srchW, actR = actX + actW;
+        var minSrch = _isStackedToolbar ? 88.0 : 94.0;
+        var ok = lvlX >= -1.0 && lvlR <= srchX + 1.0
+            && srchR <= tbW + 1.5 && actR <= tbW + 1.5
+            && (_isStackedToolbar || srchR <= actX + 1.0)
+            && srchW >= minSrch;
+        diag = $"mode={_labelMode} stacked={_isStackedToolbar} tb={tbW:0.#} lvl=[{lvlX:0.#}..{lvlR:0.#}] srch=[{srchX:0.#}..{srchR:0.#}](w={srchW:0.#}) act=[{actX:0.#}..{actR:0.#}]";
+        return ok;
+    }
     private LogRowElement Rent(LogEntry e, int tk) {
         var r = _rowPool.Count > 0 ? _rowPool.Pop() : new LogRowElement();
         r.BindIfChanged(e, _wrapLines, tk); return r;

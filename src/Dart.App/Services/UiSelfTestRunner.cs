@@ -457,6 +457,29 @@ internal static class UiSelfTestRunner {
             metrics["logs.warmEnterMs"] = warmMs;
             Require(ReferenceEquals(win.CurrentShellPage, lv), "Expected LogsView cache hit (CacheSize=3)");
             Require(lv.GetDiagnosticsSnapshot().VisibleRowCount == 60, "Expected 60 visible rows on warm re-entry");
+            var (restoreW, restoreH) = win.CurrentContentViewportMetrics;
+            var origLang = ctrl.Store.CurrentLanguage;
+            string[] toolbarLangs = ["zh", "en"];
+            double[] toolbarWidths = [412, 480, 640, 719, 720, 772, 860, 920, 946, 1139, 1140, 1280];
+            try {
+                foreach (var lang in toolbarLangs) {
+                    ctrl.Store.UpdateSettings(s => s.Language = lang);
+                    lv.Refresh();
+                    foreach (var w in toolbarWidths) {
+                        (lv.Width, lv.HorizontalAlignment) = (w, HorizontalAlignment.Left);
+                        lv.OnHostMetricsChanged(w, restoreH, true);
+                        await WaitUiSettleAsync(dq, 1);
+                        Require(lv.IsToolbarUnclippedForTest(out var tbDiag),
+                            $"LogsView toolbar overlap/clipping at lang={lang}, w={w}: {tbDiag}");
+                    }
+                }
+            } finally {
+                (lv.Width, lv.HorizontalAlignment) = (double.NaN, HorizontalAlignment.Stretch);
+                ctrl.Store.UpdateSettings(s => s.Language = origLang);
+                lv.Refresh();
+                lv.OnHostMetricsChanged(restoreW, restoreH, true);
+                await WaitUiSettleAsync(dq);
+            }
             Require(coldSyncMs < 500 && coldTotalMs < 1500 && warmMs < 600 && rotateMs < 400,
                 $"Logs perf budget exceeded (coldSync={coldSyncMs}, coldTotal={coldTotalMs}, warm={warmMs}, rotate={rotateMs})");
             return $"coldSync={coldSyncMs}ms, coldTotal={coldTotalMs}ms, warm={warmMs}ms, rotate10={rotateMs}ms (cache hit)";

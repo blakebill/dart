@@ -225,10 +225,24 @@ jobs:
 
       - name: Publish NativeAOT dartctl CLI/MCP (Release ${{ matrix.rid }})
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/cli
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet publish Dart.Cli failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path publish/cli/dartctl.exe)) {
+            throw "Published dartctl.exe missing at publish/cli/dartctl.exe"
+          }
           Copy-Item publish/cli/dartctl.exe publish/aot/dartctl.exe -Force
           ./publish/aot/dartctl.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "dartctl.exe --version failed with exit code $LASTEXITCODE"
+          }
           ./publish/aot/dartctl.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "dartctl.exe --help failed with exit code $LASTEXITCODE"
+          }
 
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe

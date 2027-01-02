@@ -103,10 +103,24 @@ dotnet publish src/Dart.App/Dart.App.csproj -c Release -r $rid --self-contained 
 Mirrors `build-and-verify` -> `Publish NativeAOT dartctl CLI/MCP (Release)` in `.github/workflows/ci.yml`:
 
 ```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 dotnet publish src/Dart.Cli/Dart.Cli.csproj -c Release -r $rid --self-contained true -p:Platform=$platform -p:EnableNativeAot=true -o publish/cli
+if ($LASTEXITCODE -ne 0) {
+  throw "dotnet publish Dart.Cli failed with exit code $LASTEXITCODE"
+}
+if (-not (Test-Path publish/cli/dartctl.exe)) {
+  throw "Published dartctl.exe missing at publish/cli/dartctl.exe"
+}
 Copy-Item publish/cli/dartctl.exe publish/aot/dartctl.exe -Force
 ./publish/aot/dartctl.exe --version
+if ($LASTEXITCODE -ne 0) {
+  throw "dartctl.exe --version failed with exit code $LASTEXITCODE"
+}
 ./publish/aot/dartctl.exe --help
+if ($LASTEXITCODE -ne 0) {
+  throw "dartctl.exe --help failed with exit code $LASTEXITCODE"
+}
 ```
 
 ### 6. Run WinUI 3 UI Self-Test (NativeAOT Binary)

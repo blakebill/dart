@@ -284,6 +284,7 @@ public sealed class AppStoreIndex {
     public long? LegacyGeoUpdatedAtMihomo { get => null; set { if (GeoUpdatedAt == 0 && value is > 0) GeoUpdatedAt = value.Value; } }
     [JPN("geoAttemptedAt_mihomo"), JI(Condition = JIC.WhenWritingNull)]
     public long? LegacyGeoAttemptedAtMihomo { get => null; set { if (GeoAttemptedAt == 0 && value is > 0) GeoAttemptedAt = value.Value; } }
+    internal AppStoreIndex ShallowClone() => (AppStoreIndex)MemberwiseClone();
 }
 
 public sealed class RealityOptions {

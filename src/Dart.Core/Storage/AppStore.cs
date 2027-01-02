@@ -212,7 +212,7 @@ public sealed class AppStore {
         Func<AppStoreIndex, bool> mutate,
         bool skipBackupMirror = false,
         Action<AppStoreIndex>? onPublishedUnderGate = null) => TransactFast(idx => {
-            var cand = ShallowCloneIndex(idx);
+            var cand = idx.ShallowClone();
             if (!mutate(cand)) return;
             PersistAndPublishWriteLocked(cand, skipBackupMirror: skipBackupMirror, onPublishedUnderGate: onPublishedUnderGate);
         });
@@ -240,33 +240,18 @@ public sealed class AppStore {
         return files;
     }
 
-    private static AppStoreIndex ShallowCloneIndex(AppStoreIndex src) => new() {
-        SchemaVersion = src.SchemaVersion, Subscriptions = src.Subscriptions,
-        Settings = src.Settings, Selected = src.Selected, ActiveSub = src.ActiveSub,
-        CustomRuleSets = src.CustomRuleSets, LocalRules = src.LocalRules, CustomNodes = src.CustomNodes,
-        LastRunning = src.LastRunning, OwnedSystemProxyServer = src.OwnedSystemProxyServer,
-        OwnedSystemProxyRestore = src.OwnedSystemProxyRestore,
-        PendingUwpLoopbackSids = src.PendingUwpLoopbackSids,
-        ManagedNodeOverride = src.ManagedNodeOverride, LastSeenAppVersion = src.LastSeenAppVersion,
-        GeoUpdatedAt = src.GeoUpdatedAt, GeoAttemptedAt = src.GeoAttemptedAt,
-        NextObjectGeneration = src.NextObjectGeneration, SettingsRevision = src.SettingsRevision,
-        SelectionRevision = src.SelectionRevision, LocalRulesRevision = src.LocalRulesRevision
-    };
-
-    private static AppStoreIndex CloneIndex(AppStoreIndex src) => new() {
-        SchemaVersion = src.SchemaVersion, Subscriptions = [.. src.Subscriptions.Select(CloneSubEntry)],
-        Settings = src.Settings.Clone(), Selected = src.Selected, ActiveSub = src.ActiveSub,
-        CustomRuleSets = [.. src.CustomRuleSets.Select(CloneCrsEntry)],
-        LocalRules = [.. src.LocalRules.Select(static r => r.Clone())],
-        CustomNodes = [.. src.CustomNodes.Select(static c => c.Clone())],
-        LastRunning = src.LastRunning, OwnedSystemProxyServer = src.OwnedSystemProxyServer,
-        OwnedSystemProxyRestore = CloneProxySnapshot(src.OwnedSystemProxyRestore),
-        PendingUwpLoopbackSids = src.PendingUwpLoopbackSids?.ToList(),
-        ManagedNodeOverride = src.ManagedNodeOverride?.Clone(), LastSeenAppVersion = src.LastSeenAppVersion,
-        GeoUpdatedAt = src.GeoUpdatedAt, GeoAttemptedAt = src.GeoAttemptedAt,
-        NextObjectGeneration = src.NextObjectGeneration, SettingsRevision = src.SettingsRevision,
-        SelectionRevision = src.SelectionRevision, LocalRulesRevision = src.LocalRulesRevision
-    };
+    private static AppStoreIndex CloneIndex(AppStoreIndex src) {
+        var clone = src.ShallowClone();
+        clone.Subscriptions = [.. src.Subscriptions.Select(CloneSubEntry)];
+        clone.Settings = src.Settings.Clone();
+        clone.CustomRuleSets = [.. src.CustomRuleSets.Select(CloneCrsEntry)];
+        clone.LocalRules = [.. src.LocalRules.Select(static r => r.Clone())];
+        clone.CustomNodes = [.. src.CustomNodes.Select(static c => c.Clone())];
+        clone.OwnedSystemProxyRestore = CloneProxySnapshot(src.OwnedSystemProxyRestore);
+        clone.PendingUwpLoopbackSids = src.PendingUwpLoopbackSids?.ToList();
+        clone.ManagedNodeOverride = src.ManagedNodeOverride?.Clone();
+        return clone;
+    }
 
     private static SubscriptionIndexEntry CloneSubEntry(SubscriptionIndexEntry s) {
         SubscriptionIndexEntry c = new() { DataFile = s.DataFile, RawFile = s.RawFile };
@@ -948,6 +933,53 @@ public sealed class AppStore {
         return names;
     }
 
+    private readonly struct ActiveProfileLockSnapshot(
+        string? activeSubId,
+        SubscriptionIndexEntry? activeEntry,
+        HydratedSubscription? activeSub,
+        SubscriptionIndexEntry? activeSubToHydrate,
+        List<CustomNodeRecord> enabledCustomNodes) {
+        public readonly string? ActiveSubId = activeSubId;
+        public readonly SubscriptionIndexEntry? ActiveEntry = activeEntry;
+        public readonly HydratedSubscription? ActiveSub = activeSub;
+        public readonly SubscriptionIndexEntry? ActiveSubToHydrate = activeSubToHydrate;
+        public readonly List<CustomNodeRecord> EnabledCustomNodes = enabledCustomNodes;
+    }
+
+    private ActiveProfileLockSnapshot CaptureActiveProfileLocked(
+        AppStoreIndex idx,
+        bool clearActiveSub,
+        HydratedSubscription? candidateActiveSub,
+        bool countCacheClone,
+        ref List<string>? pinnedFiles) {
+        var activeSubId = clearActiveSub ? null : idx.ActiveSub;
+        var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
+            ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
+        var activeSub = clearActiveSub ? null : candidateActiveSub;
+        SubscriptionIndexEntry? activeSubToHydrate = null;
+        if (!clearActiveSub && candidateActiveSub == null && activeEntry != null) {
+            if (_cachedProfile?.Id == activeEntry.Id) {
+                if (countCacheClone) Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
+                activeSub = _cachedProfile.Value.Sub.Clone(false);
+            } else {
+                activeSubToHydrate = CloneSubEntry(activeEntry);
+                pinnedFiles ??= new List<string>(2);
+                PinSnapshotFileLocked(activeEntry.DataFile, pinnedFiles);
+                PinSnapshotFileLocked(activeEntry.RawFile, pinnedFiles);
+            }
+        }
+        List<CustomNodeRecord> enabledCustomNodes = [];
+        foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
+        return new(activeSubId, activeEntry, activeSub, activeSubToHydrate, enabledCustomNodes);
+    }
+
+    private (HydratedSubscription? ActiveSub, HydratedSubscription? HydratedForCache) HydrateActiveProfileIfNeeded(
+        HydratedSubscription? activeSub, SubscriptionIndexEntry? activeSubToHydrate) {
+        if (activeSubToHydrate == null) return (activeSub, null);
+        var hydrated = HydratePinnedSubscription(activeSubToHydrate);
+        return (hydrated, hydrated);
+    }
+
     public StoreConfigBuildSnapshot CaptureConfigBuildSnapshot(
         HydratedSubscription? candidateActiveSub = null, AppSettings? candidateSettings = null,
         string? candidateSelectedNode = null, ManagedNodeOverride? candidatePinOverride = null,
@@ -956,11 +988,10 @@ public sealed class AppStore {
         double lockWaitMs = 0, lockHoldMs = 0;
         StoreStateStamp stamp = default;
         long localRulesRev = 0, settingsRev = 0, selectionRev = 0;
-        string? activeSubId = null, selectedNode = null;
+        string? selectedNode = null;
         SubscriptionMetadata? activeSubMeta = null;
-        HydratedSubscription? activeSub = candidateActiveSub, hydratedForCache = null;
-        SubscriptionIndexEntry? activeSubToHydrate = null;
-        List<CustomNodeRecord> enabledCustomNodes;
+        ActiveProfileLockSnapshot activeProfile = default;
+        HydratedSubscription? hydratedForCache = null;
         List<LocalRuleRecord> localRules;
         List<(CustomRuleSetIndexEntry Entry, ImmutableArray<string> CachedRules, bool NeedsRead)> enabledCrsWork;
         List<EnabledRuleSetStamp> enabledCrsStamps;
@@ -982,22 +1013,9 @@ public sealed class AppStore {
                     localRulesRev = idx.LocalRulesRevision;
                     settingsRev = idx.SettingsRevision;
                     selectionRev = idx.SelectionRevision;
-                    activeSubId = clearActiveSub ? null : idx.ActiveSub;
-                    var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
-                        ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
-                    activeSubMeta = activeEntry != null ? ToMetadataCopy(activeEntry) : null;
-                    if (clearActiveSub) activeSub = null;
-                    else if (candidateActiveSub == null && activeEntry != null) {
-                        if (_cachedProfile?.Id == activeEntry.Id) activeSub = _cachedProfile.Value.Sub.Clone(false);
-                        else {
-                            activeSubToHydrate = CloneSubEntry(activeEntry);
-                            pinnedFiles ??= [];
-                            PinSnapshotFileLocked(activeEntry.DataFile, pinnedFiles);
-                            PinSnapshotFileLocked(activeEntry.RawFile, pinnedFiles);
-                        }
-                    }
-                    enabledCustomNodes = [];
-                    foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
+                    activeProfile = CaptureActiveProfileLocked(
+                        idx, clearActiveSub, candidateActiveSub, countCacheClone: false, ref pinnedFiles);
+                    activeSubMeta = activeProfile.ActiveEntry != null ? ToMetadataCopy(activeProfile.ActiveEntry) : null;
                     localRules = new List<LocalRuleRecord>(idx.LocalRules.Count);
                     foreach (var r in idx.LocalRules) localRules.Add(r.Clone());
                     enabledCrsWork = [];
@@ -1026,10 +1044,9 @@ public sealed class AppStore {
 
             AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
 
-            if (activeSubToHydrate != null) {
-                activeSub = HydratePinnedSubscription(activeSubToHydrate);
-                hydratedForCache = activeSub;
-            }
+            HydratedSubscription? activeSub;
+            (activeSub, hydratedForCache) = HydrateActiveProfileIfNeeded(
+                activeProfile.ActiveSub, activeProfile.ActiveSubToHydrate);
 
             var enabledRuleSets = new List<HydratedCustomRuleSet>(enabledCrsWork.Count);
             foreach (var (e, cachedRules, needsRead) in enabledCrsWork) {
@@ -1048,20 +1065,19 @@ public sealed class AppStore {
             }
 
             return new(
-                stamp, localRulesRev, settingsRev, selectionRev, activeSubId, activeSubMeta, activeSub,
-                enabledCustomNodes, localRules, enabledRuleSets, enabledCrsStamps,
+                stamp, localRulesRev, settingsRev, selectionRev, activeProfile.ActiveSubId, activeSubMeta, activeSub,
+                activeProfile.EnabledCustomNodes, localRules, enabledRuleSets, enabledCrsStamps,
                 settings, selectedNode, nodeOverride, lockWaitMs, lockHoldMs);
         } finally {
-            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles, crsToCache: crsToCache);
+            FinishSnapshotHydration(
+                stamp.StoreEpoch, activeProfile.ActiveSubToHydrate, hydratedForCache, pinnedFiles, crsToCache: crsToCache);
         }
     }
 
     public StoreActiveProfileSnapshot CaptureActiveProfileSnapshot() {
         StoreStateStamp stamp = default;
-        string? activeSubId = null;
-        HydratedSubscription? activeSub = null, hydratedForCache = null;
-        SubscriptionIndexEntry? activeSubToHydrate = null;
-        List<CustomNodeRecord> enabledCustomNodes;
+        ActiveProfileLockSnapshot activeProfile = default;
+        HydratedSubscription? hydratedForCache = null;
         List<string>? pinnedFiles = null;
 
         try {
@@ -1070,34 +1086,19 @@ public sealed class AppStore {
                 InsideSnapshotLockHookForTest?.Invoke();
                 var idx = _index;
                 stamp = ReadStateStampLocked();
-                activeSubId = idx.ActiveSub;
-                var activeEntry = !string.IsNullOrWhiteSpace(activeSubId)
-                    ? idx.Subscriptions.FirstOrDefault(s => s.Id == activeSubId) : null;
-                if (activeEntry != null) {
-                    if (_cachedProfile?.Id == activeEntry.Id) {
-                        Interlocked.Increment(ref _subscriptionCacheCloneCountForTest);
-                        activeSub = _cachedProfile.Value.Sub.Clone(false);
-                    } else {
-                        activeSubToHydrate = CloneSubEntry(activeEntry);
-                        pinnedFiles = new List<string>(2);
-                        PinSnapshotFileLocked(activeEntry.DataFile, pinnedFiles);
-                        PinSnapshotFileLocked(activeEntry.RawFile, pinnedFiles);
-                    }
-                }
-                enabledCustomNodes = [];
-                foreach (var c in idx.CustomNodes) if (c.Enabled) enabledCustomNodes.Add(c.Clone());
+                activeProfile = CaptureActiveProfileLocked(
+                    idx, clearActiveSub: false, candidateActiveSub: null, countCacheClone: true, ref pinnedFiles);
             }
 
             AfterSnapshotLockBeforeHydrateHookForTest?.Invoke();
 
-            if (activeSubToHydrate != null) {
-                activeSub = HydratePinnedSubscription(activeSubToHydrate);
-                hydratedForCache = activeSub;
-            }
+            HydratedSubscription? activeSub;
+            (activeSub, hydratedForCache) = HydrateActiveProfileIfNeeded(
+                activeProfile.ActiveSub, activeProfile.ActiveSubToHydrate);
 
-            return new(stamp, activeSubId, activeSub, enabledCustomNodes);
+            return new(stamp, activeProfile.ActiveSubId, activeSub, activeProfile.EnabledCustomNodes);
         } finally {
-            FinishSnapshotHydration(stamp.StoreEpoch, activeSubToHydrate, hydratedForCache, pinnedFiles);
+            FinishSnapshotHydration(stamp.StoreEpoch, activeProfile.ActiveSubToHydrate, hydratedForCache, pinnedFiles);
         }
     }
 
@@ -1484,7 +1485,7 @@ public sealed class AppStore {
                 string? newData = null;
                 try {
                     newData = StageJsonWriteLocked(ProfilesDirectory, cur.Id, oldData, payload, J.Compact.SubscriptionPayload);
-                    var cand = ShallowCloneIndex(idx);
+                    var cand = idx.ShallowClone();
                     var nextSubs = new List<SubscriptionIndexEntry>(idx.Subscriptions);
                     var nextCur = CloneSubEntry(cur);
                     nextCur.DataFile = newData;
@@ -1606,7 +1607,7 @@ public sealed class AppStore {
             if (pos < 0) return false;
             var ex = idx.Subscriptions[pos];
             if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
-                var cand = ShallowCloneIndex(idx);
+                var cand = idx.ShallowClone();
                 var nextSubs = new List<SubscriptionIndexEntry>(idx.Subscriptions);
                 var nextEx = CloneSubEntry(ex);
                 nextEx.AutoUpdateLastAttemptAt = attemptedAt;
@@ -1917,7 +1918,7 @@ public sealed class AppStore {
             if (pos < 0) return false;
             var ex = idx.CustomRuleSets[pos];
             if (attemptedAt > 0 && ex.AutoUpdateLastAttemptAt != attemptedAt) {
-                var cand = ShallowCloneIndex(idx);
+                var cand = idx.ShallowClone();
                 var nextCrs = new List<CustomRuleSetIndexEntry>(idx.CustomRuleSets);
                 var nextEx = CloneCrsEntry(ex);
                 nextEx.AutoUpdateLastAttemptAt = attemptedAt;

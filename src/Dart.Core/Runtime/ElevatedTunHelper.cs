@@ -33,6 +33,7 @@ public sealed class TunElevationCanceledException(string message) : OperationCan
 public static partial class ElevatedTunHelperServer {
     public const string ServiceName = "DartTunService";
     public const string ServiceDisplayName = "Dart TUN Helper Service";
+    public const string HelperBinaryName = "DartTunHelper.exe";
     public const string ServiceSwitchArg = "--tun-service";
     public const string InstallServiceSwitchArg = "--install-tun-service";
     public const string UninstallServiceSwitchArg = "--uninstall-tun-service";
@@ -83,8 +84,51 @@ public static partial class ElevatedTunHelperServer {
     public static string ProtectedServiceDirectory =>
         Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "DartTunService");
     public static string ProtectedServiceWorkDirectory => Combine(ProtectedServiceDirectory, "workdir");
-    public static string ProtectedServiceExePath => Combine(ProtectedServiceDirectory, "Dart.exe");
+    public static string ProtectedServiceExePath => Combine(ProtectedServiceDirectory, HelperBinaryName);
     public static string ProtectedServiceFletchPath => Combine(ProtectedServiceDirectory, FletchBinaryName);
+
+    public static string? ResolveSourceHelperExecutablePath(string? currentProcessPath = null, bool searchWorkspaceFallback = true) {
+        var rawProc = HasText(currentProcessPath) ? currentProcessPath : Environment.ProcessPath;
+        var procExe = HasText(rawProc) ? Try(() => Full(rawProc.Trim().Trim('"')), "") : "";
+        if (HasText(procExe) && EqIc(GetFileName(procExe), HelperBinaryName) && File.Exists(procExe) && !Reparse(procExe))
+            return procExe;
+        var baseDir = HasText(procExe) ? (GetDirectoryName(procExe) ?? AppContext.BaseDirectory) : AppContext.BaseDirectory;
+        var sibling = Combine(baseDir, HelperBinaryName);
+        if (File.Exists(sibling) && !Reparse(sibling)) return Full(sibling);
+        if (searchWorkspaceFallback) {
+            var isArm = RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+            var (priArch, secArch) = isArm ? ("ARM64", "x64") : ("x64", "ARM64");
+            var (priRid, secRid) = isArm ? ("win-arm64", "win-x64") : ("win-x64", "win-arm64");
+            const string tfm = "net11.0-windows10.0.19041.0";
+            var dir = new DirectoryInfo(baseDir);
+            for (var i = 0; i < 10 && dir != null; i++, dir = dir.Parent) {
+                if (!File.Exists(Combine(dir.FullName, "Dart.sln"))) continue;
+                var helperBin = Combine(dir.FullName, "src", "Dart.TunHelper", "bin");
+                string[] devCands = [
+                    Combine(helperBin, priArch, "Release", tfm, priRid, HelperBinaryName),
+                    Combine(helperBin, priArch, "Release", tfm, HelperBinaryName),
+                    Combine(helperBin, "Release", tfm, priRid, HelperBinaryName),
+                    Combine(helperBin, "Release", tfm, HelperBinaryName),
+                    Combine(helperBin, priArch, "Debug", tfm, priRid, HelperBinaryName),
+                    Combine(helperBin, priArch, "Debug", tfm, HelperBinaryName),
+                    Combine(helperBin, "Debug", tfm, priRid, HelperBinaryName),
+                    Combine(helperBin, "Debug", tfm, HelperBinaryName),
+                    Combine(helperBin, secArch, "Release", tfm, secRid, HelperBinaryName),
+                    Combine(helperBin, secArch, "Release", tfm, HelperBinaryName),
+                    Combine(helperBin, secArch, "Debug", tfm, secRid, HelperBinaryName),
+                    Combine(helperBin, secArch, "Debug", tfm, HelperBinaryName),
+                    Combine(dir.FullName, "publish", "aot", HelperBinaryName),
+                    Combine(dir.FullName, "publish", "tun-helper", HelperBinaryName),
+                ];
+                foreach (var c in devCands)
+                    if (File.Exists(c) && !Reparse(c)) return Full(c);
+                break;
+            }
+        }
+        return HasText(procExe) && EqIc(GetFileName(procExe), "Dart.exe") && File.Exists(procExe) && !Reparse(procExe)
+            ? procExe
+            : null;
+    }
 
     public static bool IsPermittedCoreBinaryName(string? fileName) => EqIc(fileName, FletchBinaryName);
 
@@ -443,7 +487,7 @@ public static partial class ElevatedTunHelperServer {
     }
 
     internal static bool CanStartInstalledServiceWithoutElevation(string? currentCoreBin = null) => Try(() => {
-        var exe = Environment.ProcessPath;
+        var exe = ResolveSourceHelperExecutablePath();
         var sid = Win32Native.TryGetCurrentUserSid();
         return HasText(exe) && HasText(sid) && IsServiceInstalledAndMatching(exe, currentCoreBin, sid, out _);
     });
@@ -477,10 +521,11 @@ public static partial class ElevatedTunHelperServer {
 
     public static void InstallAndStartService(string ownerSid, string? coreBinPath = null, string? runtimeDir = null) {
         var sid = new Sid(ownerSid.Trim()).Value;
-        var exe = Environment.ProcessPath;
+        var exe = ResolveSourceHelperExecutablePath();
         if (Blank(exe) || !File.Exists(exe))
-            throw new InvalidOperationException("Cannot locate Dart.exe to install Dart TUN service.");
+            throw new InvalidOperationException("Cannot locate DartTunHelper.exe to install Dart TUN service.");
         var fletch = ResolveCoreForServiceInstall(exe, coreBinPath, runtimeDir)
+            ?? (HasText(Environment.ProcessPath) ? ResolveCoreForServiceInstall(Environment.ProcessPath, coreBinPath, runtimeDir) : null)
             ?? throw new FileNotFoundException("Cannot locate fletch.exe to stage into protected Dart TUN service directory.");
         using var scm = new ScHandle(OpenSCManagerW(null, null, 0xF003F));
         if (!scm.Ok) throw Win32Err("Failed to open Service Control Manager.");
@@ -532,12 +577,22 @@ public static partial class ElevatedTunHelperServer {
     }
 
     private static readonly HashSet<string> AllowedExactStagedServiceFiles = new(ScIc) {
+        "DartTunHelper.exe", "DartTunHelper.dll", "DartTunHelper.deps.json", "DartTunHelper.runtimeconfig.json",
         "Dart.exe", "Dart.dll", "Dart.Core.dll", "Dart.deps.json", "Dart.runtimeconfig.json",
         "WinRT.Runtime.dll", "CoreMessagingXP.dll", "dcompi.dll", "dwmcorei.dll", "marshal.dll", "MRM.dll",
         "PushNotificationsLongRunningTask.ProxyStub.dll", "Velopack.dll", "NuGet.Versioning.dll",
-        "YamlDotNet.dll", "System.Security.AccessControl.dll", "System.Security.Principal.Windows.dll",
+        "YamlDotNet.dll", "Net.Codecrete.QrCodeGenerator.dll", "ZXing.Net.dll",
+        "System.Security.AccessControl.dll", "System.Security.Principal.Windows.dll",
         "Microsoft.Win32.Registry.dll",
     };
+
+    internal static bool ShouldCopyCompanionRuntimeFiles(string srcHelperExe) {
+        if (Blank(srcHelperExe)) return false;
+        var full = Full(srcHelperExe);
+        var dir = GetDirectoryName(full);
+        var stem = GetFileNameWithoutExtension(full);
+        return HasText(dir) && HasText(stem) && File.Exists(Combine(dir, stem + ".runtimeconfig.json"));
+    }
 
     internal static bool IsAllowedStagedServiceFile(string? fileName) {
         if (Blank(fileName)) return false;
@@ -620,8 +675,8 @@ public static partial class ElevatedTunHelperServer {
     private static void ApplyProtectedWorkDirectoryAcl(string dir) =>
         new DirectoryInfo(dir).SetAccessControl(BuildProtectedWorkDirectorySecurity());
 
-    private static void StageProtectedServiceBinaries(string srcDartExe, string srcFletchExe) {
-        var srcDir = GetDirectoryName(Full(srcDartExe)) ?? throw new InvalidOperationException("Cannot resolve Dart directory.");
+    private static void StageProtectedServiceBinaries(string srcHelperExe, string srcFletchExe) {
+        var srcDir = GetDirectoryName(Full(srcHelperExe)) ?? throw new InvalidOperationException("Cannot resolve Dart TUN helper directory.");
         if (!Fu.IsValidPeExecutable(srcFletchExe, 512 * 1024))
             throw new InvalidOperationException("Source fletch.exe failed PE integrity validation.");
         var expectedFletchSha = Fu.Sha256File(srcFletchExe);
@@ -635,13 +690,16 @@ public static partial class ElevatedTunHelperServer {
             foreach (var f in Directory.EnumerateFiles(dst)) {
                 if (!keepFletch || !EqIc(Full(f), fullFletch)) Try(() => File.Delete(f));
             }
-            foreach (var f in Directory.EnumerateFiles(srcDir)) {
-                var name = GetFileName(f);
-                if (!IsAllowedStagedServiceFile(name) || EqIc(name, "Dart.exe")) continue;
-                CopyRegularFileNoReparseAtomic(f, Combine(dst, name));
+            if (ShouldCopyCompanionRuntimeFiles(srcHelperExe)) {
+                var srcExeName = GetFileName(srcHelperExe);
+                foreach (var f in Directory.EnumerateFiles(srcDir)) {
+                    var name = GetFileName(f);
+                    if (!IsAllowedStagedServiceFile(name) || EqIc(name, srcExeName) || EqIc(name, "Dart.exe") || EqIc(name, HelperBinaryName)) continue;
+                    CopyRegularFileNoReparseAtomic(f, Combine(dst, name));
+                }
             }
-            if (!CopyRegularFileNoReparseAtomic(srcDartExe, ProtectedServiceExePath))
-                throw new InvalidOperationException("Failed to stage Dart.exe safely into protected service directory.");
+            if (!CopyRegularFileNoReparseAtomic(srcHelperExe, ProtectedServiceExePath))
+                throw new InvalidOperationException($"Failed to stage {HelperBinaryName} safely into protected service directory.");
         }
         if (!keepFletch && File.Exists(srcFletchExe)) {
             if (!CopyRegularFileNoReparseAtomic(srcFletchExe, ProtectedServiceFletchPath))
@@ -866,7 +924,7 @@ public static partial class ElevatedTunHelperServer {
     }
 
     private static int RunStandaloneHelper(string[] args) {
-        int.TryParse(ReadArg(args, "--parent-pid"), out var pid);
+        _ = int.TryParse(ReadArg(args, "--parent-pid"), out var pid);
         var pipe = ReadArg(args, "--pipe");
         var authFile = ReadArg(args, "--auth-file");
         var sid = ReadArg(args, "--user-sid");

@@ -405,6 +405,30 @@ if (-not (Test-Path $stagedCliExe)) { throw "Published dartctl.exe missing at $s
 Copy-Item -Path $stagedCliExe -Destination (Join-Path $PublishDir "dartctl.exe") -Force
 Remove-Item -Recurse -Force $cliPublishDir -ErrorAction SilentlyContinue
 
+# Publish thin standalone TUN Helper service binary (DartTunHelper.exe) alongside Dart.exe
+$tunHelperPublishDir = Join-Path $PublishDir ".tunhelper-stage"
+if (Test-Path $tunHelperPublishDir) { Remove-Item -Recurse -Force $tunHelperPublishDir }
+$tunHelperPublishArgs = @(
+    "publish", (Join-Path $RepoRoot "src\Dart.TunHelper\Dart.TunHelper.csproj"),
+    "-c", "Release",
+    "-r", $rid,
+    "--self-contained", "true",
+    "-p:Platform=$msbuildPlatform",
+    "-p:Version=$Version",
+    "-o", $tunHelperPublishDir
+)
+if ($useNativeAot) {
+    $tunHelperPublishArgs += "-p:EnableNativeAot=true"
+} else {
+    $tunHelperPublishArgs += "-p:PublishSingleFile=true"
+}
+& dotnet @tunHelperPublishArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish Dart.TunHelper failed with exit code $LASTEXITCODE." }
+$stagedTunHelperExe = Join-Path $tunHelperPublishDir "DartTunHelper.exe"
+if (-not (Test-Path $stagedTunHelperExe)) { throw "Published DartTunHelper.exe missing at $stagedTunHelperExe." }
+Copy-Item -Path $stagedTunHelperExe -Destination (Join-Path $PublishDir "DartTunHelper.exe") -Force
+Remove-Item -Recurse -Force $tunHelperPublishDir -ErrorAction SilentlyContinue
+
 # Strip debug symbol files from release publish directory to prevent ~100 MB PDB bloat in installers/ZIPs
 Get-ChildItem -Path $PublishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
@@ -660,11 +684,13 @@ try {
         }
     }
 
-    # 4a. Sign main executable and dartctl CLI before creating clean no-core portable archive & no-core Velopack installer
+    # 4a. Sign main executable, dartctl CLI, and DartTunHelper before creating clean no-core portable archive & no-core Velopack installer
     $publishedDartExe = Join-Path $PublishDir "Dart.exe"
     [void](Invoke-AuthenticodeSign -TargetPath $publishedDartExe -Label "Dart.exe")
     $publishedCliExe = Join-Path $PublishDir "dartctl.exe"
     [void](Invoke-AuthenticodeSign -TargetPath $publishedCliExe -Label "dartctl.exe")
+    $publishedTunHelperExe = Join-Path $PublishDir "DartTunHelper.exe"
+    [void](Invoke-AuthenticodeSign -TargetPath $publishedTunHelperExe -Label "DartTunHelper.exe")
     $portableNoCoreZip = Join-Path $ReleaseDir "Dart-Portable-$rid-nocore.zip"
     New-ZipArchive -SourceDir $PublishDir -DestinationPath $portableNoCoreZip
     if (-not $PortableOnly) {

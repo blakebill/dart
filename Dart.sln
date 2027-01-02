@@ -10,6 +10,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Dart.Tests", "tests\Dart.Te
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Dart.Cli", "src\Dart.Cli\Dart.Cli.csproj", "{A1B2C3D4-4444-4000-8000-000000000004}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Dart.TunHelper", "src\Dart.TunHelper\Dart.TunHelper.csproj", "{A1B2C3D4-5555-4000-8000-000000000005}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
@@ -50,5 +52,13 @@ Global
 		{A1B2C3D4-4444-4000-8000-000000000004}.Debug|ARM64.Build.0 = Debug|ARM64
 		{A1B2C3D4-4444-4000-8000-000000000004}.Release|ARM64.ActiveCfg = Release|ARM64
 		{A1B2C3D4-4444-4000-8000-000000000004}.Release|ARM64.Build.0 = Release|ARM64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Debug|x64.ActiveCfg = Debug|x64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Debug|x64.Build.0 = Debug|x64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Release|x64.ActiveCfg = Release|x64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Release|x64.Build.0 = Release|x64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Debug|ARM64.ActiveCfg = Debug|ARM64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Debug|ARM64.Build.0 = Debug|ARM64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Release|ARM64.ActiveCfg = Release|ARM64
+		{A1B2C3D4-5555-4000-8000-000000000005}.Release|ARM64.Build.0 = Release|ARM64
 	EndGlobalSection
 EndGlobal

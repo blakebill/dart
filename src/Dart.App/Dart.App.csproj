@@ -5,6 +5,7 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Dart.App</RootNamespace>
     <AssemblyName>Dart</AssemblyName>
+    <AssemblyTitle>Dart Network Control</AssemblyTitle>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\build\icon.ico</ApplicationIcon>
     <Platforms>x64;ARM64</Platforms>

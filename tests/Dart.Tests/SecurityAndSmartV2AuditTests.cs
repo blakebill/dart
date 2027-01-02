@@ -113,6 +113,8 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.True(ElevatedTunHelperServer.ValidateSafeServiceConfigYaml(validYaml, out _, out var validErr), validErr);
 
         // 3. Staged service file allowlist blocks arbitrary untrusted DLLs and path traversal
+        Assert.True(ElevatedTunHelperServer.IsAllowedStagedServiceFile("DartTunHelper.exe"));
+        Assert.True(ElevatedTunHelperServer.IsAllowedStagedServiceFile("DartTunHelper.dll"));
         Assert.True(ElevatedTunHelperServer.IsAllowedStagedServiceFile("Dart.exe"));
         Assert.True(ElevatedTunHelperServer.IsAllowedStagedServiceFile("Dart.Core.dll"));
         Assert.True(ElevatedTunHelperServer.IsAllowedStagedServiceFile("Microsoft.UI.Xaml.dll"));
@@ -122,6 +124,41 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile("..\\Dart.exe"));
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile("sub/Dart.Core.dll"));
         Assert.False(ElevatedTunHelperServer.IsAllowedStagedServiceFile(""));
+    }
+
+    [Fact]
+    public void ElevatedTunHelper_ResolvesDedicatedHelperBinary_AndSkipsCompanionDllsForSingleFile()
+    {
+        Assert.Equal("DartTunHelper.exe", ElevatedTunHelperServer.HelperBinaryName);
+        Assert.Equal("DartTunHelper.exe", Path.GetFileName(ElevatedTunHelperServer.ProtectedServiceExePath));
+
+        var appWithHelper = Path.Combine(_tempDir, "app-with-helper");
+        Directory.CreateDirectory(appWithHelper);
+        var dartExe = Path.Combine(appWithHelper, "Dart.exe");
+        var helperExe = Path.Combine(appWithHelper, "DartTunHelper.exe");
+        File.WriteAllText(dartExe, "dart-stub");
+        File.WriteAllText(helperExe, "helper-stub");
+
+        Assert.Equal(
+            Path.GetFullPath(helperExe),
+            ElevatedTunHelperServer.ResolveSourceHelperExecutablePath(dartExe, searchWorkspaceFallback: false));
+        Assert.Equal(
+            Path.GetFullPath(helperExe),
+            ElevatedTunHelperServer.ResolveSourceHelperExecutablePath(helperExe, searchWorkspaceFallback: false));
+
+        // Standalone NativeAOT / single-file DartTunHelper.exe has no .runtimeconfig.json and must skip sibling WinUI DLLs
+        Assert.False(ElevatedTunHelperServer.ShouldCopyCompanionRuntimeFiles(helperExe));
+        File.WriteAllText(Path.Combine(appWithHelper, "DartTunHelper.runtimeconfig.json"), "{}");
+        Assert.True(ElevatedTunHelperServer.ShouldCopyCompanionRuntimeFiles(helperExe));
+
+        // Fallback to Dart.exe only when dedicated helper binary is absent
+        var appOnly = Path.Combine(_tempDir, "app-only");
+        Directory.CreateDirectory(appOnly);
+        var dartOnlyExe = Path.Combine(appOnly, "Dart.exe");
+        File.WriteAllText(dartOnlyExe, "dart-only-stub");
+        Assert.Equal(
+            Path.GetFullPath(dartOnlyExe),
+            ElevatedTunHelperServer.ResolveSourceHelperExecutablePath(dartOnlyExe, searchWorkspaceFallback: false));
     }
 
     [Fact]
@@ -2766,7 +2803,11 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
                 if (e.Exception is OperationCanceledException) Interlocked.Increment(ref rethrowsAtAwaiter);
             }
             // Wait until geoTask transitions to Canceled, then verify SuppressThrowing awaiter throws 0 exceptions
-            await Task.WhenAny(geoTask, Task.Delay(5000));
+            using (var waitCts = new CancellationTokenSource())
+            {
+                await Task.WhenAny(geoTask, Task.Delay(5000, waitCts.Token));
+                waitCts.Cancel();
+            }
             Assert.True(geoTask.IsCanceled);
 
             AppDomain.CurrentDomain.FirstChanceException += OnFirstChance;
@@ -2814,7 +2855,9 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
             UpdateService.LoopbackTestPinnedCertSha256 = null;
             serverCts.Cancel();
             listener.Stop();
-            await Task.WhenAny(serverTask, Task.Delay(1000));
+            using var stopCts = new CancellationTokenSource();
+            await Task.WhenAny(serverTask, Task.Delay(1000, stopCts.Token));
+            stopCts.Cancel();
         }
     }
 
@@ -3007,7 +3050,9 @@ public sealed class SecurityAndSmartV2AuditTests : IDisposable
         finally
         {
             srvCts.Cancel();
-            await Task.WhenAny(pipeServerTask, Task.Delay(1000));
+            using var stopCts = new CancellationTokenSource();
+            await Task.WhenAny(pipeServerTask, Task.Delay(1000, stopCts.Token));
+            stopCts.Cancel();
         }
     }
 

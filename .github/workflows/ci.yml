@@ -344,6 +344,31 @@ jobs:
             throw "dartctl.exe --help failed with exit code $LASTEXITCODE"
           }
 
+      - name: Publish NativeAOT DartTunHelper (Release ${{ matrix.rid }})
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish src/Dart.TunHelper/Dart.TunHelper.csproj -c Release -r ${{ matrix.rid }} --self-contained true -p:Platform=${{ matrix.platform }} -p:EnableNativeAot=true -o publish/tun-helper
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet publish Dart.TunHelper failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path publish/tun-helper/DartTunHelper.exe)) {
+            throw "Published DartTunHelper.exe missing at publish/tun-helper/DartTunHelper.exe"
+          }
+          Copy-Item publish/tun-helper/DartTunHelper.exe publish/aot/DartTunHelper.exe -Force
+          $dartDesc = (Get-Item publish/aot/Dart.exe).VersionInfo.FileDescription
+          if ($dartDesc -ne 'Dart Network Control') {
+            throw "Expected Dart.exe FileDescription 'Dart Network Control', got '$dartDesc'"
+          }
+          $helperDesc = (Get-Item publish/aot/DartTunHelper.exe).VersionInfo.FileDescription
+          if ($helperDesc -ne 'Dart TUN Helper') {
+            throw "Expected DartTunHelper.exe FileDescription 'Dart TUN Helper', got '$helperDesc'"
+          }
+          $helperProc = Start-Process -FilePath publish/aot/DartTunHelper.exe -Wait -PassThru
+          if ($helperProc.ExitCode -ne 2) {
+            throw "Expected DartTunHelper.exe (no args) to exit with code 2, got $($helperProc.ExitCode)"
+          }
+
       - name: Run WinUI 3 UI self-test (NativeAOT binary)
         run: ./scripts/run-ui-selftest.ps1 -ExePath publish/aot/Dart.exe
 

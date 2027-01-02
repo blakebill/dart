@@ -38,9 +38,9 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
     public async Task EnsureConnectedAsync(string runtimeDir, string? coreBinPath, string lang, CancellationToken ct) {
         await CA(_lifecycleLock.WaitAsync(ct));
         try {
-            var exe = Environment.ProcessPath;
+            var exe = Srv.ResolveSourceHelperExecutablePath();
             if (Blank(exe) || !File.Exists(exe))
-                throw new InvalidOperationException("Cannot locate Dart.exe to start Dart TUN service.");
+                throw new InvalidOperationException("Cannot locate DartTunHelper.exe to start Dart TUN service.");
             var sid = Win32Native.TryGetCurrentUserSid()
                 ?? throw new InvalidOperationException("Cannot resolve current Windows user SID.");
             var matching = Srv.IsServiceInstalledAndMatching(exe, coreBinPath, sid, out _);
@@ -214,7 +214,7 @@ internal sealed class ElevatedTunHelperClient : IDisposable {
                         ArrayPool<byte>.Shared.Return(buf);
                     }
                 } else if (line.StartsWith("EXITED ", Ord)) {
-                    int.TryParse(line[7..].Trim(), out var code);
+                    _ = int.TryParse(line[7..].Trim(), out var code);
                     _remoteCorePid = 0;
                     RemoteProcessExited?.Invoke(code);
                 } else {

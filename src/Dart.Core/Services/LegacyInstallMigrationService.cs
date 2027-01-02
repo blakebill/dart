@@ -18,6 +18,7 @@ public static class LegacyInstallMigrationService {
     public const string LegacyInnoUninstallKeyName = "{9B7C5E8E-64D2-4F8B-A19E-D4A7C3E0B102}_is1";
     public const string CleanupHelperSwitchArg = "--cleanup-legacy-install";
     private const string UninstallRoot = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    private static readonly string[] LegacyInstallMarkerFiles = ["Dart.exe", "Uninstall Dart.exe", @"resources\app.asar"];
     private readonly record struct Entry(string Sub, string Display, string Cmd, string Location);
 
     public static bool IsCleanupHelperInvocation(string[] args) => args.Any(static a => a.Equals(CleanupHelperSwitchArg, IC));
@@ -58,7 +59,7 @@ public static class LegacyInstallMigrationService {
         Step("CLI PATH cleanup skipped", () => CliEnvironmentService.CleanupOnUninstall(Log));
         Step("DartTunService cleanup error", () => {
             if (!Eth.IsServiceInstalledOrStaged()) return;
-            if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); } else if (Environment.ProcessPath is { Length: > 0 } exe && File.Exists(exe))
+            if (Adm.IsAdministrator()) { Eth.UninstallService(); Log("Uninstalled DartTunService directly (elevated)."); } else if ((Eth.ResolveSourceHelperExecutablePath() ?? Environment.ProcessPath) is { Length: > 0 } exe && File.Exists(exe))
                 if (Adm.TryRunElevatedProcess(exe, Eth.UninstallServiceSwitchArg, out var c, out var dec, waitTimeoutMs: 10_000))
                     Log($"Invoked elevated DartTunService uninstall (exit={c}).");
                 else if (dec) Log("User declined UAC for DartTunService removal.");
@@ -98,7 +99,7 @@ public static class LegacyInstallMigrationService {
         if (Fu.HasReparsePointInPath(full) || File.Exists(Combine(full, "Update.exe"))
             || PathsOverlap(full, currentRootDir) || PathsOverlap(full, appData)
             || PathsOverlap(full, Eth.ProtectedServiceDirectory)) return false;
-        return Try(() => new[] { "Dart.exe", "Uninstall Dart.exe", @"resources\app.asar" }.Any(f => File.Exists(Combine(full, f)))
+        return Try(() => LegacyInstallMarkerFiles.Any(f => File.Exists(Combine(full, f)))
             || Directory.EnumerateFiles(full, "unins*.exe").Any(static f => IsInnoUninstallerFileName(GetFileName(f))));
     }
     internal static bool ShortcutBytesPointToLegacyDir(ReadOnlySpan<byte> lnkBytes, string legacyDir, string? currentRootDir) {

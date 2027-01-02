@@ -50,7 +50,18 @@ jobs:
           restore-keys: |
             nuget-${{ runner.os }}-win-x64-
 
+      - name: Check preinstalled PSScriptAnalyzer module
+        id: check_psscriptanalyzer
+        run: |
+          $requiredVersion = [version]$env:PSSCRIPTANALYZER_VERSION
+          $installed = Get-Module -ListAvailable -Name PSScriptAnalyzer |
+            Where-Object { $_.Version -eq $requiredVersion } |
+            Select-Object -First 1
+          $value = if ($null -ne $installed) { 'true' } else { 'false' }
+          "preinstalled=$value" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Cache PSScriptAnalyzer module
+        if: steps.check_psscriptanalyzer.outputs.preinstalled != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/Documents/PowerShell/Modules/PSScriptAnalyzer
@@ -101,19 +112,48 @@ jobs:
           restore-keys: |
             nuget-${{ runner.os }}-${{ matrix.rid }}-
 
-      - name: Cache bundled Fletch and GeoData
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore bundled Fletch and GeoData cache
+        id: restore_fletch_bin
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: bin
-          key: fletch-bin-${{ matrix.fletch_arch }}-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}
+          key: fletch-bin-${{ matrix.fletch_arch }}-latest-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}
           restore-keys: |
+            fletch-bin-${{ matrix.fletch_arch }}-latest-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}-
             fletch-bin-${{ matrix.fletch_arch }}-
 
       - name: Sync bundled Fletch (${{ matrix.fletch_arch }}) and GeoData
+        id: sync_fletch_bin
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FLETCH_ATTESTATION_POLICY: require
-        run: ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
+          CACHE_MATCHED_KEY: ${{ steps.restore_fletch_bin.outputs.cache-matched-key }}
+          CACHE_KEY_PREFIX: fletch-bin-${{ matrix.fletch_arch }}-latest-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}-
+        run: |
+          $manifestPath = 'bin/manifest.json'
+          $beforeHash = if (Test-Path $manifestPath) {
+            (Get-FileHash -Path $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          } else {
+            ''
+          }
+          ./scripts/fetch-core.ps1 -Arch ${{ matrix.fletch_arch }}
+          $afterHash = if (Test-Path $manifestPath) {
+            (Get-FileHash -Path $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          } else {
+            ''
+          }
+          $matchedKey = [string]$env:CACHE_MATCHED_KEY
+          $keyPrefix = [string]$env:CACHE_KEY_PREFIX
+          $changed = ($beforeHash -ne $afterHash) -or (-not $matchedKey.StartsWith($keyPrefix, [System.StringComparison]::Ordinal))
+          $value = if ($changed) { 'true' } else { 'false' }
+          "cache_changed=$value" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Save bundled Fletch and GeoData cache
+        if: steps.sync_fletch_bin.outputs.cache_changed == 'true' && hashFiles('bin/manifest.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: fletch-bin-${{ matrix.fletch_arch }}-latest-${{ hashFiles('Directory.Build.props', 'scripts/_common.ps1', 'scripts/fetch-core.ps1', 'scripts/build-fgd.ps1') }}-${{ hashFiles('bin/manifest.json') }}
 
       - name: Build & run unit tests (${{ matrix.arch }})
         run: dotnet test --project tests/Dart.Tests/Dart.Tests.csproj -c Release --report-trx --results-directory TestResults/${{ matrix.arch }}
